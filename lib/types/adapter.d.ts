@@ -27,22 +27,66 @@ export declare const REMOTE_METHODS: Readonly<Record<string, {
     readonly method: string;
 }>>;
 /**
- * 读取宿主树的真实 DSH 版本（0.1.2 起 host.describe 由 facade 合成）。
- * 锚点按序探测 profile 依赖树里的 package.json（facade 与 DSH 装在同一
- * profile 的 node_modules，向上走目录树即命中）：
- * 1. `@deepseek-ai/dsh` —— 0.1.5 及更早的树里作为传递依赖存在；
- * 2. `@deepseek-ai/dsh-base` —— profile 的直接依赖，任何线都存在，且版本
- *    与 DSH_VERSION 同钉（0.2.0 起 CLI 包不再进 profile 树，实测 192.168.33.11
- *    测试栈：只找 dsh 时回退 0.0.1，加 dsh-base 锚点后恢复真版本）。
+ * Which anchor produced the host version, so a caller can tell "we really know"
+ * from "we gave up". A version string alone cannot express that distinction, and
+ * silently reporting a protocol constant as the host version is how a
+ * capability gate gets closed for the wrong reason.
+ */
+/**
+ * Where a host version came from.
  *
- * 都读不到（非标准布局/文件缺失）回退协议号 '0.0.1'：manager 侧对版本只作
- * 信息展示（DSH-FACTS §6 纪律不变），拿不到真版本时不误导。
+ * Documented here rather than with per-member JSDoc: `tsc` emits a union that
+ * carries inline member comments as a broken declaration (`export type X = `
+ * followed by the comments), which leaves trailing whitespace in a generated
+ * artifact and makes `git diff --check` fail on `lib/types/*.d.ts`.
+ *
+ * - `dsh-package`: `@deepseek-ai/dsh` package.json found above this module.
+ * - `dsh-base-package`: `@deepseek-ai/dsh-base` package.json found above it.
+ * - `unknown`: nothing readable, so `version` is the protocol fallback and NOT
+ *   a host version. Capability gates must not treat it as a real version.
+ */
+export type HostVersionSource = 'dsh-package' | 'dsh-base-package' | 'unknown';
+/** One host-version probe result. */
+export interface HostVersionProbe {
+    /** Version string; `'0.0.1'` when `source === 'unknown'`. */
+    readonly version: string;
+    readonly source: HostVersionSource;
+    /** Whether `version` may be used for capability decisions. */
+    readonly known: boolean;
+    /** Where the answer came from (a path or a reason), for diagnostics. */
+    readonly detail: string;
+}
+/** Protocol fallback when no host version can be read. */
+export declare const UNKNOWN_HOST_VERSION = "0.0.1";
+/**
+ * Read the host tree's DSH version, recording WHERE it came from.
+ *
+ * Anchors, in order, walking up from this module (the facade and DSH live in the
+ * same profile tree):
+ * 1. `@deepseek-ai/dsh` — present as a transitive dependency on 0.1.5 and older;
+ * 2. `@deepseek-ai/dsh-base` — a direct profile dependency on every line, pinned
+ *    to the same version as the runtime (0.2.0 moved the CLI package out of the
+ *    profile tree, so `dsh` alone regressed to the protocol fallback).
+ *
+ * Node's resolution is also asked (`createRequire.resolve`) before the blind
+ * directory walk, which covers hoisted/pnpm layouts where the package sits in a
+ * store rather than next to the plugin.
+ *
+ * When nothing is readable the result says `source: 'unknown'` instead of
+ * pretending `'0.0.1'` is the host's version.
+ */
+export declare const probeHostDshVersion: () => HostVersionProbe;
+/**
+ * Version string for display. Kept for callers that only want the string, but
+ * use {@link probeHostDshVersion} whenever a decision depends on it.
  */
 export declare const readHostDshVersion: () => string;
+/** The probe result for this process (computed once, like the version it carries). */
+export declare const HOST_VERSION: HostVersionProbe;
 /**
  * 0.1.2 无 host.describe Remote；网关合成它。version 返回宿主树的真实 DSH
- * 版本（readHostDshVersion，读不到回退协议号 '0.0.1'）——manager 的探活与
- * 状态页据此展示节点版本，兼容性告警仍以 manager 侧 COMPAT 校验为准。
+ * 版本（读不到时是协议号，并由 HOST_VERSION.known 明确标记），manager 的
+ * 探活与状态页据此展示节点版本，兼容性告警仍以 manager 侧 COMPAT 校验为准。
  */
 export declare const HOST_DESCRIBE: Readonly<{
     version: string;
@@ -79,10 +123,82 @@ export declare const invokeRemote: (invoker: GatewayInvoker, method: string, pay
  *   inserted 消息；0.1.2 把用户消息放进 inbox 事件，manager 不认 spliced）
  * - projections 原样透传（values.title 对齐）
  */
+/** Bound on the iterator cleanup: an uncooperative `return()` must not stall a response. */
+export declare const HISTORY_CLEANUP_TIMEOUT_MS = 2000;
+/** Options carrying the caller's deadline and lifetime into one history read. */
+export interface ReadHistoryOptions {
+    /** Client/lifetime cancellation; aborts the stream open and the first-frame wait. */
+    signal?: AbortSignal;
+    /** Bounded wait for a cleanup that never settles. */
+    cleanupTimeoutMs?: number;
+    /**
+     * Logical-message window for the snapshot (`maxMessages` on `session/follow`).
+     * Passing it makes the FIRST page respect `limit` exactly like later pages, so a
+     * caller can page a small history instead of only a truncated one.
+     */
+    maxMessages?: number;
+}
+/** One durable record as the host spells it inside a snapshot or a page. */
+export interface HistoryRecord {
+    type?: unknown;
+    event?: {
+        type?: unknown;
+        seq?: unknown;
+        data?: unknown;
+    };
+}
+/**
+ * Translate host records (snapshot or `session/page`) into the frozen wire shape.
+ *
+ * Shared by the first page (follow snapshot) and every older page so both paths
+ * can never disagree about dropping `chunks`, mapping `agent/inbox/spliced`, or
+ * passing SessionWireEvents through untouched.
+ *
+ * Spliced translation is deduplicated against native events BY IDENTITY ONLY.
+ *
+ * Why not by text: 0.2.x logs a prompt both as `agent/inbox/spliced` (inbox
+ * bookkeeping) and as a native `user/message` with the durable seq and
+ * `source.rpcId`. Emitting both looked like a duplicate and produced a seq-less
+ * user message no client could correlate. But identical text is NOT identical
+ * input — a user may legitimately send the same sentence twice — so matching on a
+ * content signature silently deleted a real message. The spliced entry names the
+ * message it describes (`inserted[].id`), and that id is the only safe key.
+ *
+ * Trade-off, stated rather than hidden: if a host emits a spliced copy with no id
+ * AND its native counterpart has no matching id, the copy is delivered (duplicate)
+ * instead of being dropped. Delivering a duplicate is recoverable; deleting a real
+ * user message is not.
+ */
+export declare const translateRecords: (records: readonly HistoryRecord[]) => unknown[];
+/**
+ * Read one snapshot frame and translate it, releasing the stream on every path.
+ *
+ * The stream is opened for the snapshot only, so it must be closed even when:
+ *   - the first frame never arrives (the client disconnects, the host stalls),
+ *   - the first frame is malformed, or
+ *   - the translation throws.
+ * Cancellation is its own controller combined with the caller's signal: aborting
+ * a history read must never cancel the session's turn (only `session.cancel`
+ * does that), and must not disturb other observers of the same session.
+ *
+ * `rawRecords` and `throughSeq` are returned for the paging extension: the cursor
+ * must be derived from the host's own durable records and snapshot cursor, not
+ * from the translated (and partially dropped) event list.
+ */
 export declare const readHistory: (streamer: {
     stream(request: InvokeRemoteRequest): Promise<AsyncIterable<unknown>>;
-}, sessionId: string) => Promise<{
+}, sessionId: string, options?: ReadHistoryOptions) => Promise<{
     events: unknown[];
     hasMore: boolean;
     projections: unknown;
+    rawRecords: HistoryRecord[];
+    throughSeq: number | null;
 }>;
+/**
+ * Close a stream nobody will iterate (the read already timed out).
+ *
+ * Kept off the instance so `readHistory` stays a pure function: the caller passes
+ * the cleanup budget and the release is bounded, because an uncooperative
+ * `return()` must not hold the event loop open.
+ */
+export declare const releaseUnobserved: (stream: AsyncIterable<unknown>, cleanupTimeoutMs: number) => Promise<void>;

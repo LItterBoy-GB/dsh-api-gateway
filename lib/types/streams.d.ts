@@ -6,7 +6,13 @@
  * 把增量事件与快照投影翻译成老 mux 帧形（server-request 信封）广播给
  * 所有已连接的下行 WS 客户端（mirror 0.1.1 全量广播语义，manager 本地按
  * sessionId 过滤）。
+ *
+ * 生命周期纪律（B2）：每条流都有 controller + iterator + pump + generation，
+ * close/dispose 真正取消并 await 收尾；开流未完成时卸载 → 迟到成功的流立即
+ * 收尾且不入册；旧代的 finally 不能删除同 sessionId 的新注册项。
  */
+/** Upper bound on stream cleanup: an uncooperative iterator must not stall unload. */
+export declare const STREAM_CLEANUP_TIMEOUT_MS = 2000;
 export interface StreamFrame {
     type?: unknown;
     event?: unknown;
@@ -19,6 +25,7 @@ export interface SessionStreamer {
         namespace: string;
         method: string;
         args: Record<string, unknown>;
+        signal?: AbortSignal;
     }): Promise<AsyncIterable<unknown>>;
 }
 export interface MuxBroadcaster {
@@ -63,23 +70,49 @@ export declare class FollowRegistry {
      * assistant/chunk wire 形。false（默认）= 已验证线上一个字节都不多带。
      */
     private readonly assistantStream;
-    private readonly streams;
-    private readonly pumpLoops;
+    private readonly cleanupTimeoutMs;
+    private readonly entries;
+    /** Sessions whose open is in flight; keeps ensure() idempotent under concurrency. */
     private readonly pending;
+    /** Sessions whose in-flight open was cancelled before its stream arrived. */
+    private readonly pendingCloses;
+    private generation;
+    private disposed;
+    /** Diagnostic accessors for lifecycle assertions (tests and /health). */
+    readonly stats: {
+        opened: number;
+        closed: number;
+        lateOpens: number;
+        cleanupsTimedOut: number;
+    };
     constructor(streamer: SessionStreamer, broadcast: (json: string) => void, log: (line: string) => void, 
     /**
      * 宿主支持 opt-in 直播流时（hostSupportsAssistantStream）follow 请求带
      * `assistantStream:true`，泵把 `{type:'assistant-stream'}` 成员翻译回老
      * assistant/chunk wire 形。false（默认）= 已验证线上一个字节都不多带。
      */
-    assistantStream?: boolean);
+    assistantStream?: boolean, cleanupTimeoutMs?: number);
     /** 打开该会话的 follow 流并启动泵（幂等：含开流中的会话，防并发双开）。 */
     ensure(sessionId: string): void;
     private start;
+    /** Close a stream that arrived after its registration was cancelled. */
+    private releaseLateStream;
     private pump;
-    /** 结束并关闭该会话的流（无 AbortSignal 可用时只能等迭代自然终止）。 */
-    close(sessionId: string): void;
+    /**
+     * End one session's stream: abort its controller, release the iterator, and
+     * wait for the pump to settle (bounded).
+     *
+     * An open that is still in flight has no iterator yet, so it cannot be aborted
+     * directly. It is remembered as "stopped" (`pendingCloses`) and the arriving
+     * stream is released by `start()` instead of being registered.
+     * @returns whether a live registration or an in-flight open was found.
+     */
+    close(sessionId: string): Promise<boolean>;
+    /** Cancel every stream and refuse later registration (plugin unload). */
+    dispose(): Promise<void>;
     known(): string[];
+    /** Sessions whose stream open is still in flight. */
+    pendingOpens(): string[];
 }
 /**
  * 宿主级 `session/control` 流桥（0.1.2-rc.1 源码实证，session-controller
@@ -91,18 +124,35 @@ export declare class FollowRegistry {
  *
  * queue/jobs 帧不翻译：老契约里 manager 的 mux 分发显式忽略它们，无消费者。
  * 流终止（宿主失败）3 秒后重开，mirror manager mux 的重连语义。
+ * dispose 取消正在阻塞的 next 并禁止重连；每次连接代数隔离，旧代不能清理新代。
  */
 export declare class ControlBridge {
     private readonly streamer;
     private readonly broadcast;
     private readonly log;
     private readonly retryMs;
+    private readonly cleanupTimeoutMs;
     private disposed;
     private running;
     private timer;
-    constructor(streamer: SessionStreamer, broadcast: (json: string) => void, log: (line: string) => void, retryMs?: number);
+    private controller;
+    private generation;
+    private loopDone;
+    /** Diagnostic counters for lifecycle assertions. */
+    readonly stats: {
+        opens: number;
+        closes: number;
+        timedOut: number;
+        aborted: number;
+    };
+    constructor(streamer: SessionStreamer, broadcast: (json: string) => void, log: (line: string) => void, retryMs?: number, cleanupTimeoutMs?: number);
     /** 开流并泵帧；幂等，dispose 后不再重连。 */
     start(): void;
     private loop;
-    dispose(): void;
+    /** Bounded iterator cleanup shared by the normal and the late-stream paths. */
+    private release;
+    /** Cancel the in-flight stream and the retry timer; further starts are refused. */
+    dispose(): Promise<void>;
+    /** Whether a control stream is currently open (diagnostics / tests). */
+    isRunning(): boolean;
 }

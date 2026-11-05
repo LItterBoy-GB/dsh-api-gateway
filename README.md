@@ -32,10 +32,18 @@ semver-declared:
 
 | DSH | Status | Evidence |
 | --- | --- | --- |
+| `0.2.1-rc.5` | ✅ verified (facade 0.2.6-rc.1) | Fresh isolated profile installed from the candidate tgz: real model turns, tool call, continuation, live chunks, paging, question card, approval decline, cancel, and pure-HTTP waiting state + answer |
 | `0.2.0-rc.2` | ✅ verified | Full-chain smoke + question/approval card chains + V3→V4 session-volume migration on the standalone Docker stack (facade 0.2.4, host 192.168.33.11); npm `latest` line |
 | `0.1.5-rc.2` | ✅ verified | Full-chain + card-chain smoke on facade 0.2.4 (dual-compat regression of the 0.2.0 corridor work) and on `#b592b4f` before it; see the install note below |
 | `0.1.2-rc.1` | ✅ verified | Full-chain smoke (`dsh-agent-manager/scripts/smoke-proxy-b.ts`, real model turn) |
 | `0.1.1-rc.2` | ⚠️ legacy | Wire contract frozen from this era; not the supported base |
+
+> **Scope note for 0.2.6-rc.1 (honest boundary)**: the missing-Peer and
+> `$events/result` confirmation paths are covered by `host-bridge`; OLDER hosts take
+> the peer-less branch, but only UNIT TESTS prove that branch's request shape — it
+> has **not** been re-run against a real 0.1.x host. The 0.1.x ✅ rows above refer
+> to facade 0.2.4/0.2.5 measurements and do not transfer to 0.2.6-rc.1. Re-run the
+> acceptance suite on the target host before relying on that corridor.
 
 > **0.1.5 install note**: npm's strict peer resolution rejects the default
 > install (ERESOLVE) even though the range covers 0.1.5 semantically —
@@ -276,14 +284,51 @@ value no longer takes part in any request path).
 | GET | `{prefix}/events.mux` (WebSocket upgrade) | X-API-Key |
 
 `POST {prefix}/proxy/<method>` takes a client-request envelope and returns a
-server-response envelope (HTTP is always 200; success lives in `result.ok`).
+server-response envelope (HTTP is always 200; success lives in `result.ok`, and a
+business failure carries the HOST's code in `result.error.code` instead of being
+flattened into `gateway/internal`).
 Methods served in-process: `session.list` / `session.create` / `session.prompt`
-/ `session.cancel` / `session.history` (follow-stream snapshot translation) /
+/ `session.cancel` / `session.history` /
 `session.rename` / `session.fork` / `session.updateQueue` / `session.attachment`
 / `session.models` (modelCatalog translation) / `session.selectModel` /
 `host.describe` (synthesized protocol constant `0.0.1`, DSH-FACTS §6). Anything
 whitelisted but not migrated answers 501 `method_not_migrated` — the facade
 never silently forwards down a dead path.
+
+### `session.history` paging
+
+```json
+{"sessionId": "...", "limit": 50}
+{"sessionId": "...", "cursor": "<nextCursor from the previous page>", "limit": 50}
+```
+
+Returns `{events, hasMore, projections, throughSeq?, nextCursor?, truncated?}`.
+
+- `limit`: logical messages (host `maxMessages`), default 50, max 200 — the FIRST
+  page honours it too.
+- `cursor`: an opaque, server-issued token bound to the session and the window.
+  An invalid cursor is an ERROR, never silently ignored: 400 `bad_cursor` with
+  `reason` ∈ `cursor-malformed` / `cursor-session-mismatch` / `cursor-too-long` /
+  `cursor-version-unsupported` / `cursor-not-advancing` / `cursor-out-of-range`.
+- `throughSeq`: fixed for the whole walk, so events arriving mid-walk cannot shift
+  the window.
+- Pages walk BACKWARDS (page 1 is the newest tail); prepend each page for ascending
+  order.
+- A host that truncates without a usable position → `hasMore:false` +
+  `truncated:true` + `reason:"no-paging-position"` rather than a fake complete
+  history. A host with no `session/page` answers 501 `paging_unsupported` for
+  cursor requests only.
+- Errors are classified by identity: an unknown session or a permission failure
+  surfaces as itself; only a genuinely missing method becomes
+  `paging_unsupported`.
+
+### History read deadline
+
+`historyTimeoutMs` (default 30000) bounds BOTH the stream open and the first frame,
+and the read also stops when the client disconnects or the plugin unloads. Expiry is
+a FAILURE (`gateway/timeout`), never an empty history. A stream that arrives after
+the deadline is released instead of leaking. Reading history never calls
+`session.cancel` and never disturbs another observer.
 
 `sessions/{id}/sandbox-mode` pins `{ "mode": "read-only" | "workspace-write" }`
 (`danger-full-access` requires `allowFullAccess: true`) on a **live** session by
@@ -293,6 +338,22 @@ sandbox mode (used once, right after creation).
 
 `respond` uses the legacy `{ accepted, reason? }` receipts; question claims /
 declines (ASK_CANCELLED semantics) / approval outcomes behave exactly as 0.1.1.
+A `question/resolved` or `approval/resolved` frame is broadcast ONLY after the host
+confirms the outcome (`$events/result` returning `result.ok:true`); a failed
+delivery broadcasts `outcome:"delivery-failed"` instead of a fake `answered` or
+`allowed-once`. `/health` reports the difference via `answererResultDelivered`
+and `answererResultFailures`.
+
+The answerer's own liveness is observable: `/health` carries `answererRemote`
+(`state` ∈ `connecting` / `live` / `stopped` / `unavailable`, with `generation` and
+`reason`) and `answererLive`. A mount only succeeds after the host sends `ready`,
+and a dead pump is retried with backoff — so "health says remote but no card ever
+arrives" can no longer happen.
+
+**Pure HTTP works**: without any WS connection you can distinguish running /
+waiting / finished and answer a pending card (`GET {prefix}/answerer/pending` does
+not depend on the mux, and `POST {prefix}/respond` settles it). Live deltas
+(`assistant/chunk`, `session/projection`) still require the WS.
 
 The mux upgrade path is also registered at `{prefix}/proxy/events.mux`, so
 clients with the uniform "base + method" convention (the manager's rpc base is

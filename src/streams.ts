@@ -6,7 +6,14 @@
  * 把增量事件与快照投影翻译成老 mux 帧形（server-request 信封）广播给
  * 所有已连接的下行 WS 客户端（mirror 0.1.1 全量广播语义，manager 本地按
  * sessionId 过滤）。
+ *
+ * 生命周期纪律（B2）：每条流都有 controller + iterator + pump + generation，
+ * close/dispose 真正取消并 await 收尾；开流未完成时卸载 → 迟到成功的流立即
+ * 收尾且不入册；旧代的 finally 不能删除同 sessionId 的新注册项。
  */
+
+/** Upper bound on stream cleanup: an uncooperative iterator must not stall unload. */
+export const STREAM_CLEANUP_TIMEOUT_MS = 2_000
 
 export interface StreamFrame {
   type?: unknown
@@ -17,7 +24,7 @@ export interface StreamFrame {
 }
 
 export interface SessionStreamer {
-  stream(request: { namespace: string; method: string; args: Record<string, unknown> }): Promise<AsyncIterable<unknown>>
+  stream(request: { namespace: string; method: string; args: Record<string, unknown>; signal?: AbortSignal }): Promise<AsyncIterable<unknown>>
 }
 
 export interface MuxBroadcaster {
@@ -87,11 +94,42 @@ export const buildProjectionFrame = (sessionId: string, key: string, value: unkn
   })
 }
 
+/** Settle `promise`, or give up after `ms`. Used only for cleanup. */
+const settleWithin = async (promise: Promise<unknown>, ms: number): Promise<'settled' | 'timeout'> => {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      promise.then(() => 'settled' as const, () => 'settled' as const),
+      new Promise<'timeout'>((resolve) => { timer = setTimeout(() => resolve('timeout'), ms) }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+/** One registered follow stream and everything needed to end it deterministically. */
+interface FollowEntry {
+  readonly sessionId: string
+  /** Generation: bumped per registration so a stale pump cannot evict a new one. */
+  readonly generation: number
+  readonly controller: AbortController
+  iterator: AsyncIterator<unknown> | null
+  pump: Promise<void> | null
+  /** Set once someone asked to stop it (close/dispose). */
+  stopping: boolean
+}
+
 /** 会话 follow 流注册表：幂等 ensure、事件泵、广播、关闭。 */
 export class FollowRegistry {
-  private readonly streams = new Map<string, AsyncIterable<unknown>>()
-  private readonly pumpLoops = new Map<string, Promise<void>>()
+  private readonly entries = new Map<string, FollowEntry>()
+  /** Sessions whose open is in flight; keeps ensure() idempotent under concurrency. */
   private readonly pending = new Set<string>()
+  /** Sessions whose in-flight open was cancelled before its stream arrived. */
+  private readonly pendingCloses = new Set<string>()
+  private generation = 0
+  private disposed = false
+  /** Diagnostic accessors for lifecycle assertions (tests and /health). */
+  readonly stats = { opened: 0, closed: 0, lateOpens: 0, cleanupsTimedOut: 0 }
 
   constructor(
     private readonly streamer: SessionStreamer,
@@ -103,19 +141,26 @@ export class FollowRegistry {
      * assistant/chunk wire 形。false（默认）= 已验证线上一个字节都不多带。
      */
     private readonly assistantStream: boolean = false,
+    private readonly cleanupTimeoutMs: number = STREAM_CLEANUP_TIMEOUT_MS,
   ) {}
 
   /** 打开该会话的 follow 流并启动泵（幂等：含开流中的会话，防并发双开）。 */
   ensure(sessionId: string): void {
-    if (this.streams.has(sessionId) || this.pending.has(sessionId)) return
+    if (this.disposed) return
+    if (this.entries.has(sessionId) || this.pending.has(sessionId)) return
     this.pending.add(sessionId)
-    void this.start(sessionId).finally(() => this.pending.delete(sessionId))
+    void this.start(sessionId)
   }
 
   private async start(sessionId: string): Promise<void> {
-    let stream: AsyncIterable<unknown>
+    const generation = ++this.generation
+    const cancelledEarly = this.pendingCloses.delete(sessionId)
+    const entry: FollowEntry = {
+      sessionId, generation, controller: new AbortController(), iterator: null, pump: null, stopping: cancelledEarly,
+    }
     try {
-      stream = await this.streamer.stream({
+      this.stats.opened += 1
+      const stream = await this.streamer.stream({
         namespace: 'session',
         method: 'follow',
         args: {
@@ -124,17 +169,44 @@ export class FollowRegistry {
             ...(this.assistantStream ? { assistantStream: true } : {}),
           },
         },
+        signal: entry.controller.signal,
       })
+      // The plugin may have been unloaded (or this session closed) while the open
+      // was still in flight: release the late stream instead of registering it.
+      // The cancellation flag is re-read here because close() can arrive DURING
+      // the await, after the synchronous check above.
+      if (this.disposed || entry.stopping || this.pendingCloses.delete(sessionId)) {
+        entry.stopping = true
+        entry.controller.abort()
+        this.stats.lateOpens += 1
+        await this.releaseLateStream(stream)
+        return
+      }
+      entry.iterator = stream[Symbol.asyncIterator]()
+      this.entries.set(sessionId, entry)
+      entry.pump = this.pump(entry)
     } catch (error) {
       this.log(`[ohdsh-api-facade] follow ${sessionId} open failed: ${String((error as Error)?.message ?? error)}`)
-      return
+    } finally {
+      this.pending.delete(sessionId)
     }
-    this.streams.set(sessionId, stream)
-    const pump = this.pump(sessionId, stream)
-    this.pumpLoops.set(sessionId, pump)
   }
 
-  private async pump(sessionId: string, stream: AsyncIterable<unknown>): Promise<void> {
+  /** Close a stream that arrived after its registration was cancelled. */
+  private async releaseLateStream(stream: AsyncIterable<unknown>): Promise<void> {
+    const iterator = stream[Symbol.asyncIterator]()
+    const returned = (iterator as { return?: (value?: unknown) => Promise<unknown> }).return
+    if (typeof returned === 'function') {
+      const outcome = await settleWithin(Promise.resolve().then(() => returned.call(iterator, undefined)), this.cleanupTimeoutMs)
+      if (outcome === 'timeout') {
+        this.stats.cleanupsTimedOut += 1
+        this.log('[ohdsh-api-facade] late follow stream cleanup timed out')
+      }
+    }
+  }
+
+  private async pump(entry: FollowEntry): Promise<void> {
+    const { sessionId, iterator } = entry
     // 小数 seq 状态（mirror 宿主自家客户端的排序戏法，controller client.js:1414）：
     // 直播 chunk 定位在最后一个持久事件之后、下一个持久 seq 之前——
     // seq = base + 1 - 1/(n+1)，间隙内单调递增且永不触到 base+1。
@@ -142,7 +214,9 @@ export class FollowRegistry {
     let liveBase: number | null = null
     let liveCount = 0
     try {
-      for await (const frame of stream) {
+      if (iterator === null) return
+      for await (const frame of { [Symbol.asyncIterator]: () => iterator }) {
+        if (entry.stopping) break
         const f = frame as StreamFrame
         if (f.type === 'snapshot') {
           for (const json of buildProjectionFrames(sessionId, f.projections)) this.broadcast(json)
@@ -175,21 +249,65 @@ export class FollowRegistry {
         }
       }
     } catch (error) {
-      this.log(`[ohdsh-api-facade] follow ${sessionId} stream ended: ${String((error as Error)?.message ?? error)}`)
+      if (!entry.stopping) this.log(`[ohdsh-api-facade] follow ${sessionId} stream ended: ${String((error as Error)?.message ?? error)}`)
     } finally {
-      this.streams.delete(sessionId)
-      this.pumpLoops.delete(sessionId)
+      // Only the CURRENT generation may remove itself: a stale pump must not
+      // delete a newer registration for the same session.
+      const current = this.entries.get(sessionId)
+      if (current !== undefined && current.generation === entry.generation) this.entries.delete(sessionId)
     }
   }
 
-  /** 结束并关闭该会话的流（无 AbortSignal 可用时只能等迭代自然终止）。 */
-  close(sessionId: string): void {
-    this.streams.delete(sessionId)
-    this.pumpLoops.delete(sessionId)
+  /**
+   * End one session's stream: abort its controller, release the iterator, and
+   * wait for the pump to settle (bounded).
+   *
+   * An open that is still in flight has no iterator yet, so it cannot be aborted
+   * directly. It is remembered as "stopped" (`pendingCloses`) and the arriving
+   * stream is released by `start()` instead of being registered.
+   * @returns whether a live registration or an in-flight open was found.
+   */
+  async close(sessionId: string): Promise<boolean> {
+    const entry = this.entries.get(sessionId)
+    if (entry === undefined) {
+      if (!this.pending.has(sessionId)) return false
+      // Mark the in-flight open: start() checks this and releases the late stream.
+      this.pendingCloses.add(sessionId)
+      return true
+    }
+    entry.stopping = true
+    entry.controller.abort()
+    this.entries.delete(sessionId)
+    if (entry.iterator !== null) {
+      const returned = (entry.iterator as { return?: (value?: unknown) => Promise<unknown> }).return
+      if (typeof returned === 'function') {
+        const outcome = await settleWithin(Promise.resolve().then(() => returned.call(entry.iterator, undefined)), this.cleanupTimeoutMs)
+        if (outcome === 'timeout') {
+          this.stats.cleanupsTimedOut += 1
+          this.log(`[ohdsh-api-facade] follow ${sessionId} iterator cleanup timed out`)
+        }
+      }
+    }
+    this.stats.closed += 1
+    if (entry.pump !== null) await settleWithin(entry.pump, this.cleanupTimeoutMs)
+    return true
+  }
+
+  /** Cancel every stream and refuse later registration (plugin unload). */
+  async dispose(): Promise<void> {
+    this.disposed = true
+    const sessions = [...this.entries.keys()]
+    await Promise.all(sessions.map(async (sessionId) => { await this.close(sessionId) }))
+    this.entries.clear()
   }
 
   known(): string[] {
-    return [...this.streams.keys()]
+    return [...this.entries.keys()]
+  }
+
+  /** Sessions whose stream open is still in flight. */
+  pendingOpens(): string[] {
+    return [...this.pending]
   }
 }
 
@@ -203,31 +321,50 @@ export class FollowRegistry {
  *
  * queue/jobs 帧不翻译：老契约里 manager 的 mux 分发显式忽略它们，无消费者。
  * 流终止（宿主失败）3 秒后重开，mirror manager mux 的重连语义。
+ * dispose 取消正在阻塞的 next 并禁止重连；每次连接代数隔离，旧代不能清理新代。
  */
 export class ControlBridge {
   private disposed = false
   private running = false
   private timer: ReturnType<typeof setTimeout> | null = null
+  private controller: AbortController | null = null
+  private generation = 0
+  private loopDone: Promise<void> = Promise.resolve()
+  /** Diagnostic counters for lifecycle assertions. */
+  readonly stats = { opens: 0, closes: 0, timedOut: 0, aborted: 0 }
 
   constructor(
     private readonly streamer: SessionStreamer,
     private readonly broadcast: (json: string) => void,
     private readonly log: (line: string) => void,
     private readonly retryMs = 3_000,
+    private readonly cleanupTimeoutMs: number = STREAM_CLEANUP_TIMEOUT_MS,
   ) {}
 
   /** 开流并泵帧；幂等，dispose 后不再重连。 */
   start(): void {
+    if (this.disposed) return
     this.disposed = false
-    void this.loop()
+    this.loopDone = this.loop(++this.generation)
   }
 
-  private async loop(): Promise<void> {
+  private async loop(generation: number): Promise<void> {
     if (this.running || this.disposed) return
     this.running = true
+    const controller = new AbortController()
+    this.controller = controller
+    let iterator: AsyncIterator<unknown> | null = null
     try {
-      const stream = await this.streamer.stream({ namespace: 'session', method: 'control', args: {} })
-      for await (const frame of stream) {
+      this.stats.opens += 1
+      const stream = await this.streamer.stream({ namespace: 'session', method: 'control', args: {}, signal: controller.signal })
+      if (this.disposed || generation !== this.generation) {
+        iterator = stream[Symbol.asyncIterator]()
+        await this.release(iterator, 'control')
+        return
+      }
+      iterator = stream[Symbol.asyncIterator]()
+      for await (const frame of { [Symbol.asyncIterator]: () => iterator as AsyncIterator<unknown> }) {
+        if (this.disposed || generation !== this.generation) break
         const f = frame as {
           type?: unknown
           value?: unknown
@@ -250,17 +387,48 @@ export class ControlBridge {
         }
       }
     } catch (error) {
-      this.log(`[ohdsh-api-facade] control stream ended: ${String((error as Error)?.message ?? error)}`)
+      if (!this.disposed && !controller.signal.aborted) {
+        this.log(`[ohdsh-api-facade] control stream ended: ${String((error as Error)?.message ?? error)}`)
+      }
     } finally {
+      if (iterator !== null) await this.release(iterator, 'control')
+      if (this.controller === controller) this.controller = null
       this.running = false
+      this.stats.closes += 1
     }
-    if (!this.disposed) {
-      this.timer = setTimeout(() => { this.timer = null; void this.loop() }, this.retryMs)
+    if (!this.disposed && generation === this.generation) {
+      this.timer = setTimeout(() => { this.timer = null; this.loopDone = this.loop(++this.generation) }, this.retryMs)
     }
   }
 
-  dispose(): void {
+  /** Bounded iterator cleanup shared by the normal and the late-stream paths. */
+  private async release(iterator: AsyncIterator<unknown>, label: string): Promise<void> {
+    const returned = (iterator as { return?: (value?: unknown) => Promise<unknown> }).return
+    if (typeof returned !== 'function') return
+    const outcome = await settleWithin(Promise.resolve().then(() => returned.call(iterator, undefined)), this.cleanupTimeoutMs)
+    if (outcome === 'timeout') {
+      this.stats.timedOut += 1
+      this.log(`[ohdsh-api-facade] ${label} iterator cleanup timed out`)
+    }
+  }
+
+  /** Cancel the in-flight stream and the retry timer; further starts are refused. */
+  async dispose(): Promise<void> {
     this.disposed = true
+    this.generation += 1
     if (this.timer !== null) { clearTimeout(this.timer); this.timer = null }
+    if (this.controller !== null) {
+      this.stats.aborted += 1
+      this.controller.abort()
+    }
+    // Wait for the pump to finish its own finally block (iterator release
+    // included), so a caller can assert that nothing is still running.
+    await settleWithin(this.loopDone, this.cleanupTimeoutMs)
+    this.running = false
+  }
+
+  /** Whether a control stream is currently open (diagnostics / tests). */
+  isRunning(): boolean {
+    return this.running
   }
 }

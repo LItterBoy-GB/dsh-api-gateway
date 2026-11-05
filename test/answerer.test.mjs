@@ -202,7 +202,12 @@ const remoteSetup = async () => {
     (line) => logs.push(line),
   )
   const harness = makeRemoteCarrier()
-  const dispose = await answerer.mountRemote(harness.carrier)
+  // The mount completes only on the host's `ready` frame (N02), so deliver it the
+  // way a real host does instead of assuming the open is enough.
+  const mounting = answerer.mountRemote(harness.carrier)
+  await tick()
+  harness.push({ type: 'ready', clientId: 'client-1', host: { home: '/home' } })
+  const dispose = await mounting
   return { broadcast, logs, answerer, dispose, ...harness }
 }
 
@@ -354,4 +359,89 @@ test('remote dispose: aborts the stream and releases pending entries', async () 
   dispose()
   assert.equal(answerer.pendingCount(), 0, 'unloading releases every pending entry')
   close()
+})
+
+// ---- B1: a failed delivery must never be reported as a confirmed answer ----
+
+/** Carrier whose result delivery always fails, like a 403 from the gateway. */
+const makeFailingResultCarrier = () => {
+  const queue = []
+  let waiter = null
+  let closed = false
+  const source = {
+    async *[Symbol.asyncIterator]() {
+      for (;;) {
+        while (queue.length > 0) yield queue.shift()
+        if (closed) return
+        await new Promise((resolve) => { waiter = resolve })
+      }
+    },
+  }
+  return {
+    carrier: {
+      openStream: async () => source,
+      sendResult: async () => { throw new Error('$events/result: HTTP 403') },
+    },
+    push: (value) => { queue.push(value); if (waiter !== null) { waiter(); waiter = null } },
+    close: () => { closed = true; if (waiter !== null) { waiter(); waiter = null } },
+  }
+}
+
+test('remote question: a failed result delivery reports delivery-failed, not answered', async () => {
+  const broadcast = []
+  const logs = []
+  const answerer = new Answerer((json) => broadcast.push(JSON.parse(json)), (line) => logs.push(line))
+  const harness = makeFailingResultCarrier()
+  // Mount completes on the host ready frame (N02).
+  const mounting = answerer.mountRemote(harness.carrier)
+  await tick()
+  harness.push({ type: 'ready', clientId: 'client-1', host: { home: '/home' } })
+  const dispose = await mounting
+  try {
+    harness.push({
+      type: 'waterfall', event: 'user-questions/request', eventId: 'ev-fail', agentId: 's1',
+      request: { questions: [{ id: 'q1', question: 'proceed?' }] },
+    })
+    await tick()
+    const frame = broadcast[0]
+    answerer.settle({
+      rpcId: frame.rpcId,
+      result: { ok: true, value: { answer: { answers: [{ id: 'q1', selected: ['yes'] }] } } },
+    })
+    await tick()
+    const resolved = broadcast.find((entry) => entry.method === 'question/resolved')
+    assert.equal(resolved.payload.outcome, 'delivery-failed',
+      'the host never confirmed the answer, so the card must not claim it was answered')
+    assert.equal(answerer.stats.resultFailures, 1)
+    assert.match(String(answerer.lastResultError), /403/)
+    assert.equal(answerer.stats.resultDelivered, 0)
+  } finally {
+    dispose()
+  }
+})
+
+test('remote approval: a failed result delivery never reports a granted outcome', async () => {
+  const broadcast = []
+  const answerer = new Answerer((json) => broadcast.push(JSON.parse(json)), () => {})
+  const harness = makeFailingResultCarrier()
+  // Mount completes on the host ready frame (N02).
+  const mounting = answerer.mountRemote(harness.carrier)
+  await tick()
+  harness.push({ type: 'ready', clientId: 'client-1', host: { home: '/home' } })
+  const dispose = await mounting
+  try {
+    harness.push({
+      type: 'waterfall', event: 'approval/request', eventId: 'ev-appr-fail', agentId: 's1',
+      request: { toolName: 'pwsh', reason: 'needs a write' },
+    })
+    await tick()
+    const frame = broadcast[0]
+    answerer.settle({ rpcId: frame.rpcId, result: { ok: true, value: { outcome: 'allowed-once' } } })
+    await tick()
+    const resolved = broadcast.find((entry) => entry.method === 'approval/resolved')
+    assert.equal(resolved.payload.outcome, 'delivery-failed',
+      'an approval the host never received must not be reported as granted')
+  } finally {
+    dispose()
+  }
 })

@@ -62,6 +62,15 @@ export interface Config {
     allowFullAccess: boolean;
     /** Optional override for the proxy whitelist; defaults to DEFAULT_PROXY_WHITELIST. */
     proxyWhitelist: string[];
+    /**
+     * Deadline for one `session.history` read, in milliseconds.
+     *
+     * Bounds BOTH phases that can stall: opening the host stream and waiting for
+     * its snapshot frame. A host that accepts the open and never sends the frame
+     * used to pin the HTTP request until some outer timeout — or forever. Expiry is
+     * a failure (`gateway/timeout`), never an empty history.
+     */
+    historyTimeoutMs: number;
 }
 export declare const Config: z<Schemastery.ObjectS<{
     prefix: z<string, string>;
@@ -75,6 +84,7 @@ export declare const Config: z<Schemastery.ObjectS<{
     proxyTarget: z<string, string>;
     allowFullAccess: z<boolean, boolean>;
     proxyWhitelist: z<string[], string[]>;
+    historyTimeoutMs: z<number, number>;
 }>, Schemastery.ObjectT<{
     prefix: z<string, string>;
     enabled: z<boolean, boolean>;
@@ -87,6 +97,7 @@ export declare const Config: z<Schemastery.ObjectS<{
     proxyTarget: z<string, string>;
     allowFullAccess: z<boolean, boolean>;
     proxyWhitelist: z<string[], string[]>;
+    historyTimeoutMs: z<number, number>;
 }>>;
 declare const _default: {
     inject: string[];
@@ -102,6 +113,7 @@ declare const _default: {
         proxyTarget: z<string, string>;
         allowFullAccess: z<boolean, boolean>;
         proxyWhitelist: z<string[], string[]>;
+        historyTimeoutMs: z<number, number>;
     }>, Schemastery.ObjectT<{
         prefix: z<string, string>;
         enabled: z<boolean, boolean>;
@@ -114,6 +126,7 @@ declare const _default: {
         proxyTarget: z<string, string>;
         allowFullAccess: z<boolean, boolean>;
         proxyWhitelist: z<string[], string[]>;
+        historyTimeoutMs: z<number, number>;
     }>>;
     apply(ctx: Context, config: Config): void;
 };

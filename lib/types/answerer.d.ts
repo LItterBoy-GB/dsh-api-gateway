@@ -18,6 +18,28 @@ export interface RemoteEventCarrier {
 }
 /** manager 不回应的最长期限（超时让位给链上其它应答器，如浏览器 UI）。 */
 export declare const ANSWER_TIMEOUT_MS: number;
+/**
+ * How long the `$events` handshake may take before the mount is declared failed.
+ * Without this the caller waits forever on a host that accepts the stream and
+ * never sends `ready`.
+ */
+export declare const READY_TIMEOUT_MS = 15000;
+/** Lifecycle of the remote answerer, as reported by `remoteStatus()`. */
+export interface RemoteStatus {
+    /** `connecting` = stream open, no ready yet; `live` = pumping cards. */
+    state: 'connecting' | 'live' | 'stopped' | 'unavailable';
+    /** Mount counter; lets a stale pump be told apart from the current one. */
+    generation: number;
+    /** Why it stopped (or why it could not start); null while healthy. */
+    reason: string | null;
+}
+/** Options for `mountRemote`. */
+export interface MountRemoteOptions {
+    /** Handshake deadline in ms (default `READY_TIMEOUT_MS`). */
+    readyTimeoutMs?: number;
+    /** Explicit mount generation; defaults to the next one. */
+    generation?: number;
+}
 export declare class Answerer {
     private readonly broadcast;
     private readonly log;
@@ -29,6 +51,21 @@ export declare class Answerer {
      */
     private readonly pendingBroadcasts;
     private disposers;
+    /**
+     * Delivery accounting. `resultDelivered` counts outcomes the host confirmed;
+     * `resultFailures` counts ones it did not. A confirmation frame (`answered` /
+     * `rejected`) is only broadcast for the former.
+     */
+    readonly stats: {
+        resultDelivered: number;
+        resultFailures: number;
+    };
+    /** Last delivery failure, for /health diagnostics (never question content). */
+    lastResultError: string | null;
+    /** Mount counter for the remote answerer; only the newest may report status. */
+    private generation;
+    /** Remote answerer lifecycle, surfaced by `remoteStatus()` and `/health`. */
+    private status;
     constructor(broadcast: (json: string) => void, log: (line: string) => void);
     /** 挂起项的恢复载荷清单(诊断/恢复端点用;rpcId 与 payload 原样)。 */
     pendingList(): Array<{
@@ -40,16 +77,34 @@ export declare class Answerer {
     mount(ctx: Context): () => void;
     private awaitAnswer;
     /**
-     * 打开 `$events` 流并泵帧：waterfall 帧翻译成老 mux 帧广播给 manager，
-     * manager 的 respond 到达后经 `$events/result` 认领。
+     * Open the `$events` stream and pump frames: waterfall frames are translated to
+     * the old mux shape and broadcast, and the manager's respond claims them through
+     * `$events/result`.
      *
-     * 打不开流（宿主无 typertGateway.wireStream / connection / 未注册转发事件源）
-     * 时直接抛错——调用方（index.ts）接住后回退 ctx.on 瀑布监听器路径。
-     * @returns 卸载器（中止流 + 拒绝全部挂起项）。
+     * A mount only SUCCEEDS once the host's `ready` frame arrives. Returning as soon
+     * as the stream object exists is what let the caller mark itself remote while the
+     * host had not registered this client yet — cards then never arrived, with
+     * `/health` still claiming `remote`.
+     *
+     * @param carrier - stream opener plus result delivery.
+     * @param options - `readyTimeoutMs` bounds the handshake; `generation` labels this
+     *   mount so a stale pump cannot rewrite a newer status.
+     * @returns unmount function (aborts the stream, rejects every pending card).
+     * @throws when the open fails, when `ready` misses the deadline, or when the first
+     *   frame is not `ready`.
      */
-    mountRemote(carrier: RemoteEventCarrier): Promise<() => void>;
+    mountRemote(carrier: RemoteEventCarrier, options?: MountRemoteOptions): Promise<() => void>;
+    /** Current remote-answerer state, for `/health` and recovery decisions. */
+    remoteStatus(): RemoteStatus;
+    /** Whether a live `$events` pump is answering cards right now. */
+    isRemoteLive(): boolean;
     private pumpRemote;
     private handleRemoteWaterfall;
+    /**
+     * Deliver one outcome to the host.
+     * @returns true when the host CONFIRMED it; false when delivery failed (the
+     *   failure is logged and counted, and the caller must not broadcast success).
+     */
     private sendRemoteResult;
     private broadcastResolved;
     /**

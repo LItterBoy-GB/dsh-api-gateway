@@ -23,10 +23,17 @@ semver 声明：
 
 | DSH | 状态 | 依据 |
 | --- | --- | --- |
+| `0.2.1-rc.5` | ✅ verified（门面 0.2.6-rc.1） | 全新隔离 profile 从 tgz 安装：真实模型回合、工具调用、续聊、直播 chunk、分页、问答、审批拒绝、取消、纯 HTTP 等待态与应答 |
 | `0.2.0-rc.2` | ✅ verified | 独立 Docker 栈上全链 smoke + 问答/授权卡片链 + V3→V4 会话卷迁移实测（门面 0.2.4，宿主 192.168.33.11）；npm `latest` 线 |
 | `0.1.5-rc.2` | ✅ verified | 门面 0.2.4 上的全链 + 卡片链双兼容回归（0.2.0 走廊改造后复验），以及此前 `#b592b4f` 的全链验证；见下方安装说明 |
 | `0.1.2-rc.1` | ✅ verified | 全链 smoke（`dsh-agent-manager/scripts/smoke-proxy-b.ts`，含真实模型回合） |
 | `0.1.1-rc.2` | ⚠️ legacy | 契约自该时代冻结；不再是支持基线 |
+
+> **0.2.6-rc.1 的支持范围说明（诚实边界）**：Peer 缺失（0.2.1 起宿主强制 Peer）
+> 与 `$events/result` 的确认语义在新代码里由 `host-bridge` 覆盖；**老宿主**走
+> peer-less 分支，但**只有单元测试**证明该分支的形状，**没有**在真实 0.1.x 宿主上
+> 重跑——上表里 0.1.x 的 ✅ 指的是门面 0.2.4/0.2.5 的实测结果，不能直接套到 0.2.6-rc.1。
+> 需要老宿主支撑时请先在目标宿主上重跑验收。
 
 > **0.1.5 安装说明**：虽然声明区间语义上覆盖 0.1.5，npm 的严格 peer
 > 解析仍会拒绝默认安装（ERESOLVE）——组装 0.1.5 profile 时用
@@ -238,10 +245,36 @@ nginx 前门后）：**KB Studio**（`/kb/`——知识库管理，AI 管理员�
 | GET | `{prefix}/events.mux`（WebSocket 升级） | X-API-Key |
 
 `POST {prefix}/proxy/<method>`：client-request 信封进、server-response 信封出（HTTP 恒 200，
-业务成败看 `result.ok`）。当前进程内直调方法：`session.list` / `session.create` /
-`session.prompt` / `session.cancel` / `session.history`（follow 流首帧快照翻译）/
-`host.describe`（合成协议常量 `0.0.1`，DSH-FACTS §6）；白名单其余方法暂 501
+业务成败看 `result.ok`；**业务错误码在 `result.error.code`，透传宿主码**，不再一律折叠成
+`gateway/internal`）。当前进程内直调方法：`session.list` / `session.create` / `session.prompt` /
+`session.cancel` / `session.history` / `host.describe`；白名单其余方法暂 501
 `method_not_migrated`（诚实报未迁移，绝不静默走已失效的回环转发）。
+
+### `session.history` 分页
+
+```json
+{"sessionId": "...", "limit": 50}
+{"sessionId": "...", "cursor": "<上一页的 nextCursor>", "limit": 50}
+```
+
+返回 `{events, hasMore, projections, throughSeq?, nextCursor?, truncated?}`。
+
+- `limit`：逻辑消息数（宿主 `maxMessages`），默认 50、上限 200；**第一页同样生效**。
+- `cursor`：服务端发的不透明串，绑定会话与窗口；**无效游标报错**，不会被静默忽略：
+  400 `bad_cursor` + `reason` ∈ `cursor-malformed` / `cursor-session-mismatch` /
+  `cursor-too-long` / `cursor-version-unsupported` / `cursor-not-advancing` / `cursor-out-of-range`。
+- `throughSeq`：整轮翻页固定，翻页期间产生的新事件不会让窗口漂移。
+- 向后翻页（第 1 页是最近的尾部）；要拿升序全量，把每页**前插**。
+- 宿主能截断但给不出位置 → `hasMore:false` + `truncated:true` + `reason:"no-paging-position"`，
+  不伪装完整；宿主无 `session/page` 时带 cursor 的请求 → 501 `paging_unsupported`。
+- **区分错误来源**：会话不存在、无权限等**业务错误原样上报**，只有“方法不存在”才算
+  `paging_unsupported`。
+
+### 历史读取的时限与取消
+
+`historyTimeoutMs`（默认 30000）同时约束**开流**与**首帧**，并可被客户端断开或插件卸载中止；
+超时是**失败**（`gateway/timeout`），不是“空历史”。迟到返回的流会被释放，不会留在宿主里。
+读取历史**绝不**调用 `session.cancel`，也不影响其他观察者。
 
 `sessions/{id}/sandbox-mode`：请求体 `{ "mode": "read-only" | "workspace-write" }`
 （`danger-full-access` 需 `allowFullAccess: true`），给**活会话**写一个 `sandbox/mode`
@@ -249,7 +282,18 @@ nginx 前门后）：**KB Studio**（`/kb/`——知识库管理，AI 管理员�
 唯一能按会话设置沙箱模式的通道，供 manager 在创建会话后、首次 prompt 前调用一次。
 
 `respond`：回执 = 老 apiproxy `{ accepted, reason? }`；问题认领 / 拒绝（ASK_CANCELLED 语义）/
-审批 outcome 直通，与 0.1.1 行为一致。
+审批 outcome 直通，与 0.1.1 行为一致。**只有宿主确认收到**（`$events/result` 返回
+`result.ok:true`）才广播 `question/resolved` / `approval/resolved`；投递失败广播
+`outcome:"delivery-failed"`，不再假报 `answered` / `allowed-once`。`/health` 的
+`answererResultDelivered` / `answererResultFailures` 区分这两种结果。
+
+应答器**状态可观测**：`/health` 的 `answererRemote`（`state` ∈ `connecting`/`live`/`stopped`/
+`unavailable`，带 `generation` 与 `reason`）与 `answererLive`。挂载只在宿主发来 `ready`
+之后才算成功，断流后按退避重连；不会出现“`/health` 说 remote、实际收不到卡片”的状态。
+
+**纯 HTTP 可用**：不建 WS 也能判运行 / 等待 / 结束，并能发现和处理待答项
+（`GET {prefix}/answerer/pending` 不依赖 mux 连接，`POST {prefix}/respond` 即可作答）。
+实时增量（`assistant/chunk`、`session/projection`）仍然只有 WS 提供。
 
 同一 mux 升级路径也注册在 `{prefix}/proxy/events.mux`，使客户端「base + method」的统一约定
 （manager 的 rpc base 即 `/api-gw/v1/proxy`）无需为 mux 特判。

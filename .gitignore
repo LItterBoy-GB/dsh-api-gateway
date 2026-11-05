@@ -17,3 +17,6 @@ REFACTOR.md
 REFACTOR-PLAN.md
 DESIGN.md
 PLAN*.md
+
+# Playwright CLI session artifacts (screenshots/snapshots from local UI verification)
+.playwright-cli/

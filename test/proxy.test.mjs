@@ -4,6 +4,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { createServer } from 'node:http'
 import { EventEmitter } from 'node:events'
 import { DEFAULT_PROXY_WHITELIST, isProxyMethodAllowed } from '../lib/proxy.js'
+import { translateRecords } from '../lib/adapter.js'
 import { argsFor, isMigrated, invokeRemote, readHistory, REMOTE_METHODS, translateModelCatalog } from '../lib/adapter.js'
 import plugin from '../lib/index.js'
 
@@ -154,7 +155,13 @@ test('adapter: session.history reads the follow snapshot and translates records'
     },
   }
   const value = await readHistory(streamer, 's1')
-  assert.deepEqual(value, {
+  // The frozen fields keep their exact contract; B3 adds paging metadata beside
+  // them (rawRecords / throughSeq) which callers that do not page can ignore.
+  assert.deepEqual({
+    events: value.events,
+    hasMore: value.hasMore,
+    projections: value.projections,
+  }, {
     events: [
       { event: snapshot.records[0].event },
       { event: { type: 'user/message', data: { id: 'm2', content: [{ type: 'text', text: 'hello' }] } } },
@@ -163,10 +170,18 @@ test('adapter: session.history reads the follow snapshot and translates records'
     hasMore: false,
     projections: snapshot.projections,
   }, 'wire events pass through untouched; chunks dropped; spliced user messages translated to user/message')
-  assert.deepEqual(streamCalls[0], {
-    namespace: 'session', method: 'follow',
-    args: { request: { address: { kind: 'session', sessionId: 's1' } } },
-  })
+  assert.equal(value.throughSeq, 5, 'the host snapshot cursor anchors the paging window')
+  assert.equal(value.rawRecords.length, snapshot.records.length, 'raw records are kept for cursor derivation')
+  assert.deepEqual(
+    { namespace: streamCalls[0].namespace, method: streamCalls[0].method, args: streamCalls[0].args },
+    {
+      namespace: 'session', method: 'follow',
+      args: { request: { address: { kind: 'session', sessionId: 's1' } } },
+    },
+  )
+  // B2: the read is cancellable (a signal rides beside args) so a stalled
+  // first frame cannot pin the request.
+  assert.ok(streamCalls[0].signal instanceof AbortSignal, 'the follow open is cancellable')
 })
 
 test('adapter: session.history fails loud when the follow stream has no snapshot', async () => {

@@ -70,6 +70,31 @@ const REMOTE_EVENT_STREAM_PAYLOAD = { args: {} }
 /** manager 不回应的最长期限（超时让位给链上其它应答器，如浏览器 UI）。 */
 export const ANSWER_TIMEOUT_MS = 10 * 60_000
 
+/**
+ * How long the `$events` handshake may take before the mount is declared failed.
+ * Without this the caller waits forever on a host that accepts the stream and
+ * never sends `ready`.
+ */
+export const READY_TIMEOUT_MS = 15_000
+
+/** Lifecycle of the remote answerer, as reported by `remoteStatus()`. */
+export interface RemoteStatus {
+  /** `connecting` = stream open, no ready yet; `live` = pumping cards. */
+  state: 'connecting' | 'live' | 'stopped' | 'unavailable'
+  /** Mount counter; lets a stale pump be told apart from the current one. */
+  generation: number
+  /** Why it stopped (or why it could not start); null while healthy. */
+  reason: string | null
+}
+
+/** Options for `mountRemote`. */
+export interface MountRemoteOptions {
+  /** Handshake deadline in ms (default `READY_TIMEOUT_MS`). */
+  readyTimeoutMs?: number
+  /** Explicit mount generation; defaults to the next one. */
+  generation?: number
+}
+
 const mintId = (): string => `apigw-${randomBytes(16).toString('hex')}`
 
 export class Answerer {
@@ -81,6 +106,18 @@ export class Answerer {
    */
   private readonly pendingBroadcasts = new Map<string, { method: 'question/requested' | 'approval/requested'; payload: Record<string, unknown> }>()
   private disposers: Array<() => void> = []
+  /**
+   * Delivery accounting. `resultDelivered` counts outcomes the host confirmed;
+   * `resultFailures` counts ones it did not. A confirmation frame (`answered` /
+   * `rejected`) is only broadcast for the former.
+   */
+  readonly stats = { resultDelivered: 0, resultFailures: 0 }
+  /** Last delivery failure, for /health diagnostics (never question content). */
+  lastResultError: string | null = null
+  /** Mount counter for the remote answerer; only the newest may report status. */
+  private generation = 0
+  /** Remote answerer lifecycle, surfaced by `remoteStatus()` and `/health`. */
+  private status: RemoteStatus = { state: 'stopped', generation: 0, reason: 'not mounted' }
 
   constructor(
     private readonly broadcast: (json: string) => void,
@@ -211,19 +248,87 @@ export class Answerer {
   // ---- 进程内远程事件客户端应答器（方案 A：browser 同款流程，无监听顺序依赖）----
 
   /**
-   * 打开 `$events` 流并泵帧：waterfall 帧翻译成老 mux 帧广播给 manager，
-   * manager 的 respond 到达后经 `$events/result` 认领。
+   * Open the `$events` stream and pump frames: waterfall frames are translated to
+   * the old mux shape and broadcast, and the manager's respond claims them through
+   * `$events/result`.
    *
-   * 打不开流（宿主无 typertGateway.wireStream / connection / 未注册转发事件源）
-   * 时直接抛错——调用方（index.ts）接住后回退 ctx.on 瀑布监听器路径。
-   * @returns 卸载器（中止流 + 拒绝全部挂起项）。
+   * A mount only SUCCEEDS once the host's `ready` frame arrives. Returning as soon
+   * as the stream object exists is what let the caller mark itself remote while the
+   * host had not registered this client yet — cards then never arrived, with
+   * `/health` still claiming `remote`.
+   *
+   * @param carrier - stream opener plus result delivery.
+   * @param options - `readyTimeoutMs` bounds the handshake; `generation` labels this
+   *   mount so a stale pump cannot rewrite a newer status.
+   * @returns unmount function (aborts the stream, rejects every pending card).
+   * @throws when the open fails, when `ready` misses the deadline, or when the first
+   *   frame is not `ready`.
    */
-  async mountRemote(carrier: RemoteEventCarrier): Promise<() => void> {
+  async mountRemote(carrier: RemoteEventCarrier, options: MountRemoteOptions = {}): Promise<() => void> {
     const controller = new AbortController()
-    const source = await carrier.openStream(REMOTE_EVENT_STREAM_ENDPOINT, REMOTE_EVENT_STREAM_PAYLOAD, controller.signal)
-    void this.pumpRemote(source, carrier, controller.signal)
+    const generation = options.generation ?? this.generation + 1
+    this.generation = Math.max(generation, this.generation)
+    const readyTimeoutMs = options.readyTimeoutMs ?? READY_TIMEOUT_MS
+    this.status = { state: 'connecting', generation: this.generation, reason: null }
+
+    // The ready handshake: settled by the pump, or rejected by the deadline.
+    let settleReady: (clientId: string) => void = () => {}
+    let failReady: (error: Error) => void = () => {}
+    const ready = new Promise<string>((resolve, reject) => { settleReady = resolve; failReady = reject })
+    ready.catch(() => { /* surfaced through the await below */ })
+    let readyTimer: ReturnType<typeof setTimeout> | undefined
+    let handshakeDone = false
+    const done = (): boolean => handshakeDone
+    const finish = (): void => { handshakeDone = true; if (readyTimer !== undefined) clearTimeout(readyTimer) }
+
+    let source: AsyncIterable<unknown>
+    try {
+      source = await carrier.openStream(REMOTE_EVENT_STREAM_ENDPOINT, REMOTE_EVENT_STREAM_PAYLOAD, controller.signal)
+    } catch (error) {
+      this.status = { state: 'unavailable', generation: this.generation, reason: `stream open failed: ${String((error as Error)?.message ?? error)}` }
+      throw error
+    }
+
+    readyTimer = setTimeout(() => {
+      if (done()) return
+      finish()
+      failReady(new Error(`remote event stream did not become ready within ${readyTimeoutMs}ms`))
+    }, readyTimeoutMs)
+    ;(readyTimer as { unref?: () => void }).unref?.()
+
+    // The pump runs for the stream's lifetime, but it now owns the handshake and
+    // every status transition.
+    void this.pumpRemote(source, carrier, controller.signal, {
+      onReady: (clientId) => {
+        if (done()) return
+        finish()
+        settleReady(clientId)
+        this.status = { state: 'live', generation: this.generation, reason: null }
+      },
+      onStop: (reason) => {
+        const wasReady = done()
+        finish()
+        // Only the current generation may rewrite the status: a stale pump
+        // finishing must not mark a newer mount dead.
+        if (this.status.generation === this.generation) {
+          this.status = { state: 'stopped', generation: this.generation, reason }
+        }
+        if (!wasReady) failReady(new Error(`remote event stream stopped before ready: ${reason}`))
+      },
+    })
+
+    try {
+      await ready
+    } catch (error) {
+      controller.abort()
+      throw error
+    }
+
     return () => {
       controller.abort()
+      if (this.status.generation === this.generation) {
+        this.status = { state: 'stopped', generation: this.generation, reason: 'unmounted' }
+      }
       for (const [rpcId, entry] of this.pending) {
         entry.reject(new Error('gateway unloaded'))
         this.pending.delete(rpcId)
@@ -231,17 +336,29 @@ export class Answerer {
     }
   }
 
+  /** Current remote-answerer state, for `/health` and recovery decisions. */
+  remoteStatus(): RemoteStatus {
+    return { ...this.status }
+  }
+
+  /** Whether a live `$events` pump is answering cards right now. */
+  isRemoteLive(): boolean {
+    return this.status.state === 'live'
+  }
+
   private async pumpRemote(
     source: AsyncIterable<unknown>,
     carrier: RemoteEventCarrier,
     signal: AbortSignal,
+    hooks: { onReady: (clientId: string) => void; onStop: (reason: string) => void },
   ): Promise<void> {
     // eventId → 挂起项的 respond rpcId（cancel 帧到达时据此拒绝挂起项）。
     const eventEntries = new Map<string, string>()
+    let clientId: string | null = null
+    let stopReason = 'stream ended'
     try {
-      let clientId: string | null = null
       for await (const value of source) {
-        if (signal.aborted) return
+        if (signal.aborted) { stopReason = 'aborted'; return }
         if (value === null || typeof value !== 'object') continue
         const frame = value as Record<string, unknown>
         carrier.onFrame?.(
@@ -251,8 +368,12 @@ export class Answerer {
         if (clientId === null) {
           if (frame.type === 'ready' && typeof frame.clientId === 'string') {
             clientId = frame.clientId
+            hooks.onReady(clientId)
             continue
           }
+          // A stream that skips the handshake is unusable: fail loudly instead of
+          // pumping frames whose result could never be claimed.
+          stopReason = `first frame was ${String(frame.type)}, expected ready`
           this.log('[ohdsh-api-facade] remote event stream did not begin with ready — closing')
           return
         }
@@ -275,9 +396,13 @@ export class Answerer {
         )
       }
     } catch (error) {
-      this.log(`[ohdsh-api-facade] remote event stream ended (${String((error as Error)?.message ?? error)})`)
+      stopReason = String((error as Error)?.message ?? error)
+      this.log(`[ohdsh-api-facade] remote event stream ended (${stopReason})`)
     } finally {
       for (const rpcId of eventEntries.values()) this.pending.get(rpcId)?.reject(new Error('remote answerer disposed'))
+      // Always report the stop: a silently dead pump is exactly what made this
+      // defect invisible (health said "remote" while no card could arrive).
+      hooks.onStop(stopReason)
     }
   }
 
@@ -310,19 +435,26 @@ export class Answerer {
         // respond 值 = { answer: { answers } }；认领值 = { answers }（与 ctx.on 路径同形）。
         const value = await this.awaitAnswer(rpcId) as { answer?: { answers?: unknown } } | null | undefined
         const answers = (value?.answer?.answers ?? []) as AskUserQuestionAnswerItem[]
-        await this.sendRemoteResult(carrier, clientId, eventId, { kind: 'result', value: { answers } }, signal)
-        this.broadcastResolved('question/resolved', sessionId, rpcId, 'answered', null)
+        // Deliver FIRST, confirm SECOND. `answered` is only broadcast once the host
+        // acknowledged the outcome; a swallowed delivery failure used to emit a
+        // false confirmation and leave the turn waiting forever.
+        const delivered = await this.sendRemoteResult(carrier, clientId, eventId, { kind: 'result', value: { answers } }, signal)
+        if (delivered) {
+          this.broadcastResolved('question/resolved', sessionId, rpcId, 'answered', null)
+        } else {
+          this.broadcastResolved('question/resolved', sessionId, rpcId, 'delivery-failed', null)
+        }
       } catch (error) {
         if (error instanceof ManagerDeclined) {
-          this.broadcastResolved('question/resolved', sessionId, rpcId, 'cancelled', null)
-          await this.sendRemoteResult(carrier, clientId, eventId, {
+          const delivered = await this.sendRemoteResult(carrier, clientId, eventId, {
             kind: 'rejected',
             error: { name: 'UserQuestionError', message: 'the user cancelled ask_user_question', code: 'ASK_CANCELLED' },
           }, signal)
+          this.broadcastResolved('question/resolved', sessionId, rpcId, delivered ? 'cancelled' : 'delivery-failed', null)
         } else {
           this.log(`[ohdsh-api-facade] question ${rpcId} unanswered (${String((error as Error)?.message ?? error)}), delegating`)
-          this.broadcastResolved('question/resolved', sessionId, rpcId, 'cancelled', null)
-          await this.sendRemoteResult(carrier, clientId, eventId, { kind: 'next' }, signal)
+          const delivered = await this.sendRemoteResult(carrier, clientId, eventId, { kind: 'next' }, signal)
+          this.broadcastResolved('question/resolved', sessionId, rpcId, delivered ? 'cancelled' : 'delivery-failed', null)
         }
       } finally {
         eventEntries.delete(eventId)
@@ -352,32 +484,46 @@ export class Answerer {
         const value = await this.awaitAnswer(approvalId) as { outcome?: unknown } | null | undefined
         const outcome = value?.outcome
         if (typeof outcome === 'string' && APPROVAL_OUTCOMES.has(outcome)) {
-          await this.sendRemoteResult(carrier, clientId, eventId, { kind: 'result', value: outcome }, signal)
-          this.broadcastResolved('approval/resolved', sessionId, approvalId, outcome, approvalId)
+          // Same ordering rule as questions: confirm only after the host accepted it.
+          const delivered = await this.sendRemoteResult(carrier, clientId, eventId, { kind: 'result', value: outcome }, signal)
+          if (delivered) this.broadcastResolved('approval/resolved', sessionId, approvalId, outcome, approvalId)
+          else {
+              this.broadcastResolved('approval/resolved', sessionId, approvalId, 'delivery-failed', approvalId)
+          }
         } else {
           await this.sendRemoteResult(carrier, clientId, eventId, { kind: 'next' }, signal)
         }
       } catch (error) {
         this.log(`[ohdsh-api-facade] approval ${approvalId} unanswered (${String((error as Error)?.message ?? error)}), delegating`)
-        this.broadcastResolved('approval/resolved', sessionId, approvalId, 'cancelled', approvalId)
-        await this.sendRemoteResult(carrier, clientId, eventId, { kind: 'next' }, signal)
+        const delivered = await this.sendRemoteResult(carrier, clientId, eventId, { kind: 'next' }, signal)
+        this.broadcastResolved('approval/resolved', sessionId, approvalId, delivered ? 'cancelled' : 'delivery-failed', approvalId)
       } finally {
         eventEntries.delete(eventId)
       }
     }
   }
 
+  /**
+   * Deliver one outcome to the host.
+   * @returns true when the host CONFIRMED it; false when delivery failed (the
+   *   failure is logged and counted, and the caller must not broadcast success).
+   */
   private async sendRemoteResult(
     carrier: RemoteEventCarrier,
     clientId: string,
     eventId: string,
     outcome: { kind: 'result'; value?: unknown } | { kind: 'next' } | { kind: 'rejected'; error: unknown },
     signal: AbortSignal,
-  ): Promise<void> {
+  ): Promise<boolean> {
     try {
       await carrier.sendResult({ clientId, eventId, outcome }, signal)
+      this.stats.resultDelivered += 1
+      return true
     } catch (error) {
-      this.log(`[ohdsh-api-facade] remote result delivery failed (${String((error as Error)?.message ?? error)})`)
+      this.stats.resultFailures += 1
+      this.lastResultError = String((error as Error)?.message ?? error)
+      this.log(`[ohdsh-api-facade] remote result delivery failed (${this.lastResultError})`)
+      return false
     }
   }
 

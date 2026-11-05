@@ -50,7 +50,10 @@ test('FollowRegistry pumps snapshot projections and incremental events to the br
   registry.ensure('s1') // 幂等：不重复开流
   await new Promise((resolve) => setTimeout(resolve, 50))
   assert.equal(opened.length, 1, 'ensure is idempotent')
-  assert.deepEqual(opened[0], {
+  // B2: the request now carries a cancellation signal as a SIBLING of args; the
+  // frozen follow args payload itself must stay byte-identical.
+  assert.ok(opened[0].signal instanceof AbortSignal, 'the stream open is cancellable')
+  assert.deepEqual({ namespace: opened[0].namespace, method: opened[0].method, args: opened[0].args }, {
     namespace: 'session', method: 'follow',
     args: { request: { address: { kind: 'session', sessionId: 's1' } } },
   })
@@ -193,8 +196,7 @@ test('FollowRegistry without the flag keeps the legacy request byte-identical', 
   )
   registry.ensure('s2')
   await new Promise((resolve) => setTimeout(resolve, 20))
-  assert.deepEqual(opened[0], {
-    namespace: 'session', method: 'follow',
-    args: { request: { address: { kind: 'session', sessionId: 's2' } } },
+  assert.deepEqual(opened[0].args, {
+    request: { address: { kind: 'session', sessionId: 's2' } },
   })
 })

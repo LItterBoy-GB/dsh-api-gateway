@@ -1,6 +1,23 @@
+# Line endings are LF in the repository (verified with `git ls-files --eol`:
+# every indexed file is `i/lf`). Without an explicit rule, a Windows checkout
+# with core.autocrlf=true rewrites generated `lib/` files to CRLF, which makes
+# `git diff` report 16 modified build artifacts whose content is identical.
+#
+# These rules pin the files the build regenerates and the sources that produce
+# them, so a local autocrlf setting cannot manufacture a diff. They are scoped
+# deliberately: whole-repository normalization would surface unrelated churn.
 *.sh text eol=lf
 *.py text eol=lf
 *.ps1 text eol=crlf
 *.conf text eol=lf
 *.mjs text eol=lf
 Dockerfile text eol=lf
+
+# TypeScript sources and the compiled output that ships in the tarball.
+*.ts text eol=lf
+*.js text eol=lf
+*.d.ts text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf

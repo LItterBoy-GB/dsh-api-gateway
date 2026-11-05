@@ -1,6 +1,6 @@
 {
   "name": "ohdsh-api-facade",
-  "version": "0.2.5",
+  "version": "0.2.6-rc.1",
   "description": "Open-source plugin for DeepSeek Harness: an authenticated, fail-closed in-host facade that serves the harness session surface to remote clients over a frozen wire contract.",
   "license": "MIT",
   "type": "module",
@@ -38,7 +38,8 @@
     "build": "tsc -p tsconfig.json",
     "watch": "tsc -p tsconfig.json --watch",
     "prepack": "tsc -p tsconfig.json",
-    "test": "node --test test/answerer.test.mjs test/events.test.mjs test/http.test.mjs test/proxy.test.mjs test/sandbox-mode.test.mjs test/streams.test.mjs test/demos-chat-bridge.test.mjs test/demos-http-util.test.mjs",
+    "test": "node --test test/answerer.test.mjs test/events.test.mjs test/http.test.mjs test/proxy.test.mjs test/sandbox-mode.test.mjs test/streams.test.mjs test/demos-chat-bridge.test.mjs test/demos-http-util.test.mjs test/host-bridge.test.mjs test/lifecycle.test.mjs test/history-paging.test.mjs test/correlate.test.mjs test/n01-history-route.test.mjs test/n02-answerer-recovery.test.mjs test/s1-counterexamples.test.mjs test/s1-classification.test.mjs",
+    "smoke": "node scripts/validation/smoke.mjs",
     "proxy-host": "node scripts/proxy-host.mjs"
   },
   "dsh": {
