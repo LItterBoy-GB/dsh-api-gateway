@@ -35,7 +35,44 @@ if (base === '' || key === '' || cwd === '') {
   process.exit(1)
 }
 
-const evidence = { at: new Date().toISOString(), base, cwd, cases, results: [], steps: [] }
+/**
+ * Evidence identity: which ARTIFACT and which HOST produced this run.
+ *
+ * Without these a result cannot be tied to a package, and an older run can be
+ * mistaken for the current build. `DSH_CANDIDATE_TGZ` is optional but strongly
+ * recommended; when absent the field says so instead of guessing.
+ */
+const candidateTgz = process.env.DSH_CANDIDATE_TGZ ?? ''
+let candidateSha256 = null
+if (candidateTgz !== '') {
+  try {
+    const { createHash } = await import('node:crypto')
+    const { readFileSync } = await import('node:fs')
+    candidateSha256 = createHash('sha256').update(readFileSync(candidateTgz)).digest('hex').toUpperCase()
+  } catch {
+    candidateSha256 = null
+  }
+}
+const hostInfo = await (async () => {
+  try {
+    const response = await fetch(base + '/health')
+    const body = await response.json()
+    return { dshVersion: body.dshVersion, hostVersion: body.hostVersion, answerer: body.answerer }
+  } catch (error) {
+    return { error: String(error?.message ?? error) }
+  }
+})()
+
+const evidence = {
+  at: new Date().toISOString(),
+  base,
+  cwd,
+  cases,
+  candidate: { path: candidateTgz === '' ? null : candidateTgz, sha256: candidateSha256 },
+  host: hostInfo,
+  results: [],
+  steps: [],
+}
 const step = (name, value) => { evidence.steps.push({ name, at: Date.now(), ...value }) }
 const redact = (text) => (key === '' ? String(text) : String(text).split(key).join('<redacted>'))
 
@@ -110,18 +147,38 @@ if (cases.includes('g01')) {
   let pendingEntry = null
   const deadline = Date.now() + 180_000
   let sawRunning = false
+  // Ownership: the host may already hold OTHER sessions' cards (a real desktop can).
+  // Answering entries[0] blindly could type "Beta" into a user's unrelated question.
+  let foreignSeen = 0
+  const ownedIds = new Set()
   while (Date.now() < deadline) {
     const pending = await call('/answerer/pending')
     const list = await rpc('session.list', {})
     const row = (list.parsed?.result?.value?.items ?? []).find((x) => x.sessionId === sessionId)
     if (row?.running === true) sawRunning = true
-    const entries = pending.parsed?.pending ?? []
-    if (entries.length > 0) { pendingEntry = entries[0]; break }
+    for (const entry of pending.parsed?.pending ?? []) {
+      // Only this run's session, only a question card, and only with a usable id.
+      const ownedSession = entry?.payload?.sessionId === sessionId
+      const isQuestion = entry?.method === 'question/requested'
+      const questions = entry?.payload?.questions
+      const hasQuestion = Array.isArray(questions) && questions.length > 0 && typeof questions[0]?.id === 'string'
+      if (ownedSession && isQuestion && hasQuestion) { ownedIds.add(entry.rpcId); pendingEntry = entry; break }
+      foreignSeen += 1
+    }
+    if (pendingEntry !== null) break
     await new Promise((r) => setTimeout(r, 500))
   }
-  check('G01 waiting state is visible over HTTP alone', pendingEntry !== null, { pending: pendingEntry !== null })
+  check('G01 no foreign card was adopted', pendingEntry === null || pendingEntry.payload.sessionId === sessionId,
+    { foreignSeen, adoptedSession: pendingEntry?.payload?.sessionId ?? null })
+  check('G01 waiting state is visible over HTTP alone', pendingEntry !== null,
+    { pending: pendingEntry !== null, foreignSeen, note: pendingEntry === null ? 'no OWNED card appeared' : undefined })
   check('G01 running is distinguishable while waiting', sawRunning, { observedRunning: sawRunning })
   if (pendingEntry !== null) {
+    // Re-check ownership at send time: never answer a card we do not own.
+    if (pendingEntry.payload?.sessionId !== sessionId || !ownedIds.has(pendingEntry.rpcId)) {
+      check('G01 respond refused an unowned card', false, { rpcId: pendingEntry.rpcId })
+      throw new Error('refusing to answer a card that belongs to another session')
+    }
     const question = pendingEntry.payload?.questions?.[0]
     const answered = await call('/respond', {
       method: 'POST',
@@ -156,23 +213,55 @@ if (cases.includes('g02')) {
 // ---- G05: two sessions stay isolated ----
 if (cases.includes('g05')) {
   const [a, b] = await Promise.all([newSession(), newSession()])
-  const [sa, sb] = await Promise.all([
-    submit(a, 'Reply with exactly SESSION-A-ONLY.'),
-    submit(b, 'Reply with exactly SESSION-B-ONLY.'),
-  ])
-  const [da, db] = await Promise.all([waitTurn(a, sa.requestId), waitTurn(b, sb.requestId)])
-  check('G05 both concurrent turns complete', da.status === 'ok' && db.status === 'ok', { a: da.status, b: db.status })
+  // A gets a LONG turn so it is genuinely RUNNING when cancelled; B runs
+  // concurrently throughout. The earlier version waited for both to finish before
+  // cancelling, so it only ever tested "cancel a finished session".
+  const sa = await submit(a, 'Write a very long detailed essay about the history of printing, many paragraphs. Do not stop early.')
+  const sb = await submit(b, 'Reply with exactly SESSION-B-ONLY.')
+  const requestIds = { a: sa.requestId, b: sb.requestId }
+
+  // Wait until A is observably running (turn/start without turn/end).
+  const runningDeadline = Date.now() + 60_000
+  let sawAStart = false
+  while (Date.now() < runningDeadline && !sawAStart) {
+    const page = await history(a)
+    const events = page.value?.events ?? []
+    sawAStart = events.some((e) => e.event?.type === 'turn/start')
+      && !events.some((e) => e.event?.type === 'turn/end')
+    if (!sawAStart) await new Promise((r) => setTimeout(r, 400))
+  }
+  check('G05 A was actually running before the cancel', sawAStart, { sawAStart })
+
+  // Cancel A WHILE B keeps working.
+  const cancelled = await rpc('session.cancel', { sessionId: a })
+  check('G05 cancel of a running turn is accepted', cancelled.parsed?.result?.ok === true,
+    { ok: cancelled.parsed?.result?.ok })
+
+  // A must terminate as aborted/unknown - never as a successful answer.
+  const da = await waitTurn(a, requestIds.a, 60_000)
+  check('G05 the cancelled turn is not reported as completed', da.status !== 'ok',
+    { status: da.status, reason: da.reason ?? null, kind: da.kind ?? null })
+  // The raw log must attribute the stop to a cancellation, not a silent exit.
+  const cancelledPage = await history(a)
+  const cancelKinds = (cancelledPage.value?.events ?? [])
+    .filter((e) => e.event?.type === 'turn/end')
+    .map((e) => e.event?.data?.reason?.kind)
+  check('G05 the log records the turn as aborted', cancelKinds.includes('aborted'),
+    { turnEndKinds: cancelKinds })
+
+  // B must be unaffected by A's cancellation.
+  const db = await waitTurn(b, requestIds.b, 180_000)
+  check('G05 B completes despite A being cancelled', db.status === 'ok', { b: db.status })
   check('G05 answers do not cross sessions',
-    String(da.answer ?? '').includes('SESSION-A') && String(db.answer ?? '').includes('SESSION-B'),
-    { a: String(da.answer ?? '').slice(0, 60), b: String(db.answer ?? '').slice(0, 60) })
-  // Cancel A, then prove B is untouched and A can continue.
-  await rpc('session.cancel', { sessionId: a })
-  const afterB = await waitTurn(b, sb.requestId, 20_000)
-  check('G05 cancelling A leaves B intact', afterB.status === 'ok', { b: afterB.status })
+    String(db.answer ?? '').includes('SESSION-B') && !String(db.answer ?? '').includes('SESSION-A'),
+    { b: String(db.answer ?? '').slice(0, 60) })
+
   const cont = await submit(a, 'Reply with exactly A-AFTER-CANCEL.')
   const doneCont = await waitTurn(a, cont.requestId)
-  check('G05 A remains usable after cancel', doneCont.status === 'ok', { status: doneCont.status, answer: String(doneCont.answer ?? '').slice(0, 60) })
+  check('G05 A remains usable after cancel', doneCont.status === 'ok',
+    { status: doneCont.status, answer: String(doneCont.answer ?? '').slice(0, 60) })
   evidence.g05Sessions = { a, b }
+  evidence.g05RequestIds = requestIds
 }
 
 // ---- G07: paging with duplicate text ----

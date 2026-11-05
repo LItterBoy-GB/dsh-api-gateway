@@ -70,19 +70,29 @@ interface SharedFetch {
   fetch?: (request: Request, peer?: OwnedPeer) => Promise<Response>
 }
 
-/** Why a host call failed, so a caller can report it without guessing. */
+
+/**
+ * Why a host call failed.
+ *
+ * Documented here rather than with per-member JSDoc: `tsc` emits a union written
+ * with inline member comments as `export type X = ` followed by the comments,
+ * which leaves trailing whitespace in the generated declaration and makes
+ * `git show --check` fail on a build artifact.
+ *
+ * - `gateway-unavailable`: the host tree does not expose the gateway at all.
+ * - `peer-unavailable`: the host requires a peer and none could be created.
+ * - `peer-disposed`: the peer existed and was disposed (unload / lost connection).
+ * - `call-rejected`: the host refused the call (`result.ok:false` or a thrown
+ *   business error).
+ * - `result-rejected`: `$events/result` was refused by the gateway own policy.
+ * - `transport`: the call could not be delivered at all.
+ */
 export type HostCallFailure =
-  /** The host tree does not expose the gateway at all. */
   | 'gateway-unavailable'
-  /** The host requires a peer and none could be created. */
   | 'peer-unavailable'
-  /** The peer existed and was disposed (plugin unload / connection loss). */
   | 'peer-disposed'
-  /** The host refused the call (`result.ok:false` / thrown business error). */
   | 'call-rejected'
-  /** `$events/result` was refused by the gateway's own policy. */
   | 'result-rejected'
-  /** Transport-level failure with no business result. */
   | 'transport'
 
 export class HostCallError extends Error {

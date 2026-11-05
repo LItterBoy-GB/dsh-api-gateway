@@ -154,7 +154,12 @@ case "${DSH_VERSION:-}" in
       if [ "$HAVE_GW" = 1 ]; then
         echo '- id: ohdsh-api-facade'
         echo '  config:'
+        # The bundle ships fail-closed (enabled:false, bootstrap closed). An operator
+        # who supplied GW_KEY must therefore ENABLE the data plane explicitly, or the
+        # container would stay disabled despite holding a valid key.
+        if [[ -n "${GW_KEY:-}" ]]; then echo '    enabled: true'; fi
         if [[ -n "${GW_KEY:-}" ]]; then echo "    apiKeys: ['$GW_KEY']"; fi
+        if [[ -n "${GW_KEY:-}" ]]; then echo '    allowKeyProvision: false'; fi
         if [[ -n "${GW_ADMIN_KEY:-}" ]]; then echo "    adminKey: '$GW_ADMIN_KEY'"; fi
         if [[ "${GW_ALLOW_FULL_ACCESS:-}" == "true" ]]; then echo '    allowFullAccess: true'; fi
         if [[ -n "${GW_EXPOSE_ERRORS:-}" ]]; then echo "    exposeErrors: $GW_EXPOSE_ERRORS"; fi

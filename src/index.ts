@@ -787,6 +787,9 @@ export default {
           return hostBridge.stream(request as never)
         },
       }
+      // The `assistantStream` gate below reads the PROBE, not the version string: a
+      // fallback '0.0.1' must not silently disable live chunks on a real 0.2.x host,
+      // and an unknown host stays conservative instead of claiming support.
       registry = new FollowRegistry(
         streamer,
         (json) => {
@@ -797,13 +800,6 @@ export default {
           }
         },
         (line) => ctx.logger?.warn?.(line),
-        // 0.2.x 宿主：follow 请求带 assistantStream:true，直播 chunk 翻译回老
-        // assistant/chunk wire 形（打字机复活，manager 零改动）。0.1.x 线保持
-        // 已验证的原请求形状（门控与依据见 streams.ts hostSupportsAssistantStream）。
-        //
-        // The gate reads the PROBE, not the version string: a fallback '0.0.1'
-        // must not silently disable live chunks on a real 0.2.x host, and an
-        // unknown host stays conservative instead of claiming support.
         assistantStreamSupported,
       )
       answerer = new Answerer(
@@ -1284,6 +1280,12 @@ export default {
         let generation = 0
         let retryTimer: ReturnType<typeof setTimeout> | undefined
         let retryIndex = 0
+        /**
+         * Generation whose recovery timer is already pending. Collapses the
+         * pump-onStop and mount-catch paths of ONE failure into a single retry,
+         * so a duplicate timer cannot later replace a healthy mount.
+         */
+        let recoveringFor: number | null = null
         /** Guard so overlapping recovery attempts cannot pile up. */
         let mounting = false
 
@@ -1307,16 +1309,39 @@ export default {
           },
         })
 
+        /**
+         * Schedule ONE recovery attempt for a failed generation.
+         *
+         * A single mount failure reaches here twice: the pump's `onStop` fires and
+         * the mount's own `catch` fires. Without a latch the second call overwrote
+         * `retryTimer`, leaving the first timer alive to replace a later HEALTHY
+         * mount (and drop its pending cards).
+         *
+         * The latch is per generation: `recoveringFor` records which failed
+         * generation already owns a pending timer, so the two paths collapse into
+         * one attempt. A successful mount clears it.
+         *
+         * @param why - human-readable failure reason (logged only).
+         */
         const scheduleRecovery = (why: string): void => {
           if (disposed) return
+          // Already scheduled for this generation: the other path's call is a no-op.
+          if (recoveringFor !== null) return
+          recoveringFor = generation
           const delay = ANSWERER_RECOVERY_DELAYS_MS[Math.min(retryIndex, ANSWERER_RECOVERY_DELAYS_MS.length - 1)]
           retryIndex += 1
           ctx.logger?.warn?.(`[ohdsh-api-facade] answerer not live (${why}); retrying in ${delay}ms`)
+          const scheduledFor = recoveringFor
           retryTimer = setTimeout(() => {
             retryTimer = undefined
+            // Drop the latch only if it still belongs to this attempt; a newer
+            // failure may have taken ownership in the meantime.
+            if (recoveringFor === scheduledFor) recoveringFor = null
+            if (disposed) return
             generation += 1
             void mount(generation)
           }, delay)
+          ;(retryTimer as { unref?: () => void }).unref?.()
         }
 
         const mount = async (thisGeneration: number): Promise<void> => {
@@ -1332,8 +1357,12 @@ export default {
               answererStats.remoteReason = answererStats.error
               return
             }
-            // Resolves only once the host sends `ready`; a silent host times out.
-            const teardown = await answerer.mountRemote(carrier(), { generation: thisGeneration })
+            // Resolves only once the host sends `ready`; the deadline covers the
+            // OPEN too, and lifetime aborts either phase.
+            const teardown = await answerer.mountRemote(carrier(), {
+              generation: thisGeneration,
+              signal: lifetime.signal,
+            })
             if (disposed || thisGeneration !== generation) {
               teardown() // lost a race with unload or a newer generation
               return
@@ -1359,9 +1388,22 @@ export default {
           }
         }
 
+        // R1: a stream that ends AFTER `ready` must re-mount. Previously only a
+        // rejected mount scheduled recovery, so a single event-source drop stopped
+        // API answering until the whole plugin/host was reloaded.
+        answerer.setRemoteStopHandler((stoppedGeneration, reason) => {
+          if (disposed) return
+          // Ignore a stale pump: the supervisor only reacts to the mount it owns.
+          if (stoppedGeneration !== generation) return
+          answererStats.remoteState = 'stopped'
+          answererStats.remoteReason = reason
+          scheduleRecovery(reason)
+        })
+
         void mount(++generation)
         return () => {
           disposed = true
+          answerer.setRemoteStopHandler(null)
           if (retryTimer !== undefined) { clearTimeout(retryTimer); retryTimer = undefined }
           if (unmount !== null) { unmount(); unmount = null }
           disposeRemote = null

@@ -35,10 +35,15 @@ export interface RemoteStatus {
 }
 /** Options for `mountRemote`. */
 export interface MountRemoteOptions {
-    /** Handshake deadline in ms (default `READY_TIMEOUT_MS`). */
+    /** Handshake deadline in ms (default `READY_TIMEOUT_MS`); also bounds the open. */
     readyTimeoutMs?: number;
     /** Explicit mount generation; defaults to the next one. */
     generation?: number;
+    /**
+     * Plugin/connection lifetime. Aborting it aborts the OPEN as well as the
+     * handshake, so an unload never waits on a host that left `openStream` pending.
+     */
+    signal?: AbortSignal;
 }
 export declare class Answerer {
     private readonly broadcast;
@@ -66,6 +71,8 @@ export declare class Answerer {
     private generation;
     /** Remote answerer lifecycle, surfaced by `remoteStatus()` and `/health`. */
     private status;
+    /** Supervisor hook invoked when THIS generation's pump stops (enables re-mount). */
+    private onRemoteStopped;
     constructor(broadcast: (json: string) => void, log: (line: string) => void);
     /** 挂起项的恢复载荷清单(诊断/恢复端点用;rpcId 与 payload 原样)。 */
     pendingList(): Array<{
@@ -94,6 +101,27 @@ export declare class Answerer {
      *   frame is not `ready`.
      */
     mountRemote(carrier: RemoteEventCarrier, options?: MountRemoteOptions): Promise<() => void>;
+    /**
+     * Register the supervisor's stop handler.
+     *
+     * Called once by the plugin; the handler receives the generation that stopped so
+     * it can decide whether a re-mount is still wanted.
+     */
+    setRemoteStopHandler(handler: ((generation: number, reason: string) => void) | null): void;
+    /** Resolve `promise` or reject as soon as `signal` aborts, without leaking a listener. */
+    private raceAbort;
+    /**
+     * Release a stream that arrived after its mount already gave up.
+     *
+     * The mount is gone, so this only closes the stream: it must never start a pump,
+     * touch the shared status, or reject another generation's cards. Both the
+     * iterator acquisition and `return()` are bounded, and every failure is swallowed
+     * so cleanup can never replace the error that caused the abandonment.
+     *
+     * @param source - the late stream from the abandoned open.
+     * @param timeoutMs - budget for `return()`; a hostile stream must not hold the loop.
+     */
+    private cleanupLateSource;
     /** Current remote-answerer state, for `/health` and recovery decisions. */
     remoteStatus(): RemoteStatus;
     /** Whether a live `$events` pump is answering cards right now. */

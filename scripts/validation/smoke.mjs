@@ -14,8 +14,11 @@
  * configured is reported as SKIP with exit 0, because CI has no host — but a
  * gateway that is configured and unhealthy is a FAILURE, not a skip.
  */
-const base = (process.env.DSH_GATEWAY_BASE ?? '').replace(/\/+$/, '')
-const key = process.env.DSH_GATEWAY_KEY ?? ''
+// Accept both names: the workflow historically exported DSH_AGW_BASE while this
+// script read DSH_GATEWAY_BASE, so a configured CI run silently exited 0 as SKIP.
+const rawBase = process.env.DSH_GATEWAY_BASE ?? process.env.DSH_AGW_BASE ?? ''
+const base = rawBase.replace(/\/+$/, '')
+const key = process.env.DSH_GATEWAY_KEY ?? process.env.DSH_AGW_KEY ?? ''
 
 /** The key must never be printed, not even truncated. */
 const redact = (value) => {
@@ -65,6 +68,13 @@ if (key === '') {
 
 // 1) Health and service identity.
 const health = await request('/health')
+// A CONFIGURED base that cannot be reached is a FAILURE, never a skip: silently
+// exiting 0 here is how a broken deployment looked green in CI.
+if (health.status === 0) {
+  console.error(`FAIL  configured gateway is unreachable at ${base} (${health.text})`)
+  console.error('      A set DSH_GATEWAY_BASE means the smoke is expected to run; refusing to pass as SKIP.')
+  process.exit(1)
+}
 record('health answers 200', health.status === 200, `status=${health.status}`)
 record('health reports a live upstream', health.parsed?.upstream === 'ok', `upstream=${health.parsed?.upstream}`)
 record('health exposes host version diagnostics', typeof health.parsed?.hostVersion === 'object' && health.parsed?.hostVersion !== null,

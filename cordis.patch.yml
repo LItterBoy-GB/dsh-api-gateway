@@ -3,6 +3,34 @@
 # `dsh plugin add ohdsh-api-facade` applies this patch to the composed config.
 # Every option has a schema default — override a row key in your own profile
 # patch layer instead of editing this file.
+#
+# FAIL-CLOSED DEFAULTS (deliberate).
+#
+# This row previously carried no config at all, so the schema defaults applied:
+# enabled=true, apiKeys=[], allowKeyProvision=true. That meant installing the
+# plugin immediately exposed a live route with an OPEN one-time key bootstrap —
+# anyone able to reach loopback could mint a control key before the operator had
+# configured anything. "Listening on loopback" is not the same as "not enabled".
+#
+# So the bundle starts DISABLED and with the bootstrap closed. Enable it in your
+# own profile patch layer once a key is set:
+#
+#   - id: ohdsh-api-facade
+#     config:
+#       enabled: true
+#       allowKeyProvision: false
+#       apiKeys: ['<your key>']
+#
+# Expected end state: /health reports apiKeySet:true and POST /key is refused.
 - insert:
     - id: ohdsh-api-facade
       name: ohdsh-api-facade
+      config:
+        # No usable credential exists yet, so the data plane stays off.
+        enabled: false
+        # Never let a stranger mint the first key on a shared/desktop host.
+        allowKeyProvision: false
+        # Explicitly refuse full host access until an operator asks for it.
+        allowFullAccess: false
+        # Only ever surfaced once a client is actually served.
+        exposeErrors: false

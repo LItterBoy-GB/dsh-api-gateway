@@ -77,6 +77,9 @@ export const ANSWER_TIMEOUT_MS = 10 * 60_000
  */
 export const READY_TIMEOUT_MS = 15_000
 
+/** Bounded budget for releasing a stream that arrived after its mount gave up. */
+const CLEANUP_TIMEOUT_MS = 2_000
+
 /** Lifecycle of the remote answerer, as reported by `remoteStatus()`. */
 export interface RemoteStatus {
   /** `connecting` = stream open, no ready yet; `live` = pumping cards. */
@@ -89,10 +92,15 @@ export interface RemoteStatus {
 
 /** Options for `mountRemote`. */
 export interface MountRemoteOptions {
-  /** Handshake deadline in ms (default `READY_TIMEOUT_MS`). */
+  /** Handshake deadline in ms (default `READY_TIMEOUT_MS`); also bounds the open. */
   readyTimeoutMs?: number
   /** Explicit mount generation; defaults to the next one. */
   generation?: number
+  /**
+   * Plugin/connection lifetime. Aborting it aborts the OPEN as well as the
+   * handshake, so an unload never waits on a host that left `openStream` pending.
+   */
+  signal?: AbortSignal
 }
 
 const mintId = (): string => `apigw-${randomBytes(16).toString('hex')}`
@@ -118,6 +126,8 @@ export class Answerer {
   private generation = 0
   /** Remote answerer lifecycle, surfaced by `remoteStatus()` and `/health`. */
   private status: RemoteStatus = { state: 'stopped', generation: 0, reason: 'not mounted' }
+  /** Supervisor hook invoked when THIS generation's pump stops (enables re-mount). */
+  private onRemoteStopped: ((generation: number, reason: string) => void) | null = null
 
   constructor(
     private readonly broadcast: (json: string) => void,
@@ -265,55 +275,100 @@ export class Answerer {
    *   frame is not `ready`.
    */
   async mountRemote(carrier: RemoteEventCarrier, options: MountRemoteOptions = {}): Promise<() => void> {
-    const controller = new AbortController()
+    // `generation` is captured ONCE and never re-read from mutable state. Reading
+    // `this.generation` later is what let a stale mount compare against the newest
+    // one and clobber it.
     const generation = options.generation ?? this.generation + 1
     this.generation = Math.max(generation, this.generation)
+    const isCurrent = (): boolean => generation === this.generation
     const readyTimeoutMs = options.readyTimeoutMs ?? READY_TIMEOUT_MS
-    this.status = { state: 'connecting', generation: this.generation, reason: null }
 
-    // The ready handshake: settled by the pump, or rejected by the deadline.
+    // A mount owns its own controller and its own set of pending cards. Lifetime
+    // cancellation and unmount both abort THIS controller only.
+    const controller = new AbortController()
+    /** Cards this mount created; a stale teardown may only touch these. */
+    const owned = new Set<string>()
+
+    // The deadline must cover the OPEN as well as the handshake: the timer used to
+    // start only after `openStream` resolved, so a host that never resolves the
+    // open left the mount pending forever.
+    let readyTimer: ReturnType<typeof setTimeout> | undefined
+    let handshakeDone = false
     let settleReady: (clientId: string) => void = () => {}
     let failReady: (error: Error) => void = () => {}
     const ready = new Promise<string>((resolve, reject) => { settleReady = resolve; failReady = reject })
     ready.catch(() => { /* surfaced through the await below */ })
-    let readyTimer: ReturnType<typeof setTimeout> | undefined
-    let handshakeDone = false
-    const done = (): boolean => handshakeDone
     const finish = (): void => { handshakeDone = true; if (readyTimer !== undefined) clearTimeout(readyTimer) }
+    const failOnce = (error: Error): void => {
+      if (handshakeDone) return
+      finish()
+      failReady(error)
+    }
+
+    // Lifetime: an unload during the open must abort it, not wait for the host.
+    const onLifetimeAbort = (): void => {
+      controller.abort()
+      failOnce(new Error('remote event stream mount aborted by plugin unload'))
+    }
+    const lifetime = options.signal
+    if (lifetime !== undefined) {
+      if (lifetime.aborted) onLifetimeAbort()
+      else lifetime.addEventListener('abort', onLifetimeAbort, { once: true })
+    }
+
+    if (isCurrent()) this.status = { state: 'connecting', generation, reason: null }
+    readyTimer = setTimeout(() => {
+      failOnce(new Error(`remote event stream did not become ready within ${readyTimeoutMs}ms`))
+      // Abort the open so a host that never resolves it is released too.
+      controller.abort()
+    }, readyTimeoutMs)
+    // Deliberately NOT unref'd: this timer is what settles a live mount promise, so
+    // it must keep the loop alive until it either fires or is cleared.
 
     let source: AsyncIterable<unknown>
+    // Save the opening promise so a stream that arrives AFTER we gave up can still
+    // be closed. Reading an unassigned field here was dead code: it neither closed
+    // the late source nor scheduled its cleanup.
+    const opening = carrier.openStream(REMOTE_EVENT_STREAM_ENDPOINT, REMOTE_EVENT_STREAM_PAYLOAD, controller.signal)
     try {
-      source = await carrier.openStream(REMOTE_EVENT_STREAM_ENDPOINT, REMOTE_EVENT_STREAM_PAYLOAD, controller.signal)
+      // Race the open against the same deadline/lifetime signal.
+      source = await this.raceAbort(opening, controller.signal)
     } catch (error) {
-      this.status = { state: 'unavailable', generation: this.generation, reason: `stream open failed: ${String((error as Error)?.message ?? error)}` }
+      finish()
+      lifetime?.removeEventListener('abort', onLifetimeAbort)
+      if (isCurrent()) {
+        this.status = { state: 'unavailable', generation, reason: `stream open failed: ${String((error as Error)?.message ?? error)}` }
+      }
+      // Cancel THIS generation's signal first, then arrange bounded cleanup of the
+      // eventual source. cleanupNeverWins below guarantees this cannot overwrite the
+      // original error, start a pump, or touch a newer generation.
+      controller.abort()
+      void opening.then(
+        (late) => this.cleanupLateSource(late, CLEANUP_TIMEOUT_MS),
+        () => { /* the open failed; nothing to release */ },
+      )
       throw error
     }
 
-    readyTimer = setTimeout(() => {
-      if (done()) return
-      finish()
-      failReady(new Error(`remote event stream did not become ready within ${readyTimeoutMs}ms`))
-    }, readyTimeoutMs)
-    ;(readyTimer as { unref?: () => void }).unref?.()
-
-    // The pump runs for the stream's lifetime, but it now owns the handshake and
-    // every status transition.
+    // The pump runs for the stream's lifetime and owns every status transition.
     void this.pumpRemote(source, carrier, controller.signal, {
+      owned,
       onReady: (clientId) => {
-        if (done()) return
+        if (handshakeDone) return
         finish()
         settleReady(clientId)
-        this.status = { state: 'live', generation: this.generation, reason: null }
+        if (isCurrent()) this.status = { state: 'live', generation, reason: null }
       },
       onStop: (reason) => {
-        const wasReady = done()
+        const wasReady = handshakeDone
         finish()
-        // Only the current generation may rewrite the status: a stale pump
-        // finishing must not mark a newer mount dead.
-        if (this.status.generation === this.generation) {
-          this.status = { state: 'stopped', generation: this.generation, reason }
-        }
+        lifetime?.removeEventListener('abort', onLifetimeAbort)
+        // ONLY the current generation may rewrite the shared status.
+        if (isCurrent()) this.status = { state: 'stopped', generation, reason }
         if (!wasReady) failReady(new Error(`remote event stream stopped before ready: ${reason}`))
+        // Tell the supervisor so it can re-mount. Without this a stream that ends
+        // after `ready` stopped answering cards until the host was reloaded.
+        this.onRemoteStopped?.(generation, reason)
       },
     })
 
@@ -321,18 +376,91 @@ export class Answerer {
       await ready
     } catch (error) {
       controller.abort()
+      lifetime?.removeEventListener('abort', onLifetimeAbort)
       throw error
     }
 
     return () => {
       controller.abort()
-      if (this.status.generation === this.generation) {
-        this.status = { state: 'stopped', generation: this.generation, reason: 'unmounted' }
+      lifetime?.removeEventListener('abort', onLifetimeAbort)
+      if (isCurrent()) {
+        this.status = { state: 'stopped', generation, reason: 'unmounted' }
       }
-      for (const [rpcId, entry] of this.pending) {
-        entry.reject(new Error('gateway unloaded'))
+      // Release ONLY this mount's cards: a stale teardown used to reject every
+      // pending entry, including cards the newer generation was serving.
+      for (const rpcId of owned) {
+        const entry = this.pending.get(rpcId)
+        if (entry === undefined) continue
         this.pending.delete(rpcId)
+        this.pendingBroadcasts.delete(rpcId)
+        entry.reject(new Error('gateway unloaded'))
       }
+      owned.clear()
+    }
+  }
+
+  /**
+   * Register the supervisor's stop handler.
+   *
+   * Called once by the plugin; the handler receives the generation that stopped so
+   * it can decide whether a re-mount is still wanted.
+   */
+  setRemoteStopHandler(handler: ((generation: number, reason: string) => void) | null): void {
+    this.onRemoteStopped = handler
+  }
+
+  /** Resolve `promise` or reject as soon as `signal` aborts, without leaking a listener. */
+  private async raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+    if (signal.aborted) throw new Error('aborted before start')
+    let settled = false
+    try {
+      return await Promise.race([
+        promise.then((value) => { settled = true; return value }, (error) => { settled = true; throw error }),
+        new Promise<never>((_, reject) => {
+          const fail = (): void => {
+            if (!settled) reject(new Error('aborted while opening the remote event stream'))
+          }
+          signal.addEventListener('abort', fail, { once: true })
+          promise.then(
+            () => signal.removeEventListener('abort', fail),
+            () => signal.removeEventListener('abort', fail),
+          )
+        }),
+      ])
+    } finally {
+      settled = true
+    }
+  }
+
+  /**
+   * Release a stream that arrived after its mount already gave up.
+   *
+   * The mount is gone, so this only closes the stream: it must never start a pump,
+   * touch the shared status, or reject another generation's cards. Both the
+   * iterator acquisition and `return()` are bounded, and every failure is swallowed
+   * so cleanup can never replace the error that caused the abandonment.
+   *
+   * @param source - the late stream from the abandoned open.
+   * @param timeoutMs - budget for `return()`; a hostile stream must not hold the loop.
+   */
+  private async cleanupLateSource(source: AsyncIterable<unknown>, timeoutMs: number): Promise<void> {
+    try {
+      const iterator = source[Symbol.asyncIterator]()
+      const released = (iterator as { return?: (value?: unknown) => Promise<unknown> }).return
+      if (typeof released !== 'function') return
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const bounded = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs)
+        if (typeof timer === 'object' && timer !== null) (timer as { unref?: () => void }).unref?.()
+      })
+      await Promise.race([
+        Promise.resolve().then(() => released.call(iterator, undefined)).then(() => undefined, () => undefined),
+        bounded,
+      ])
+      if (timer !== undefined) clearTimeout(timer)
+    } catch {
+      // A stream that cannot be iterated needs no cleanup, and a throw from
+      // `return()` must not escape: the original mount error is the real story.
     }
   }
 
@@ -350,7 +478,11 @@ export class Answerer {
     source: AsyncIterable<unknown>,
     carrier: RemoteEventCarrier,
     signal: AbortSignal,
-    hooks: { onReady: (clientId: string) => void; onStop: (reason: string) => void },
+    hooks: {
+      owned: Set<string>
+      onReady: (clientId: string) => void
+      onStop: (reason: string) => void
+    },
   ): Promise<void> {
     // eventId → 挂起项的 respond rpcId（cancel 帧到达时据此拒绝挂起项）。
     const eventEntries = new Map<string, string>()
@@ -392,7 +524,7 @@ export class Answerer {
         // 就是 SessionId——core/agent/src/index.ts 实证），manager 按它路由。
         void this.handleRemoteWaterfall(
           frame.event, frame.eventId, clientId, frame.agentId,
-          frame.request as Record<string, unknown>, eventEntries, carrier, signal,
+          frame.request as Record<string, unknown>, eventEntries, hooks.owned, carrier, signal,
         )
       }
     } catch (error) {
@@ -413,6 +545,7 @@ export class Answerer {
     sessionId: string,
     request: Record<string, unknown>,
     eventEntries: Map<string, string>,
+    owned: Set<string>,
     carrier: RemoteEventCarrier,
     signal: AbortSignal,
   ): Promise<void> {
@@ -425,6 +558,8 @@ export class Answerer {
         questions: Array.isArray(request.questions) ? request.questions : [],
       }
       this.pendingBroadcasts.set(rpcId, { method: 'question/requested', payload })
+      // Record ownership: only THIS mount may reject the card on teardown.
+      owned.add(rpcId)
       this.broadcast(JSON.stringify({
         type: 'server-request',
         rpcId,
@@ -473,6 +608,8 @@ export class Answerer {
         reason: typeof request.reason === 'string' ? request.reason : null,
       }
       this.pendingBroadcasts.set(approvalId, { method: 'approval/requested', payload })
+      // Record ownership: only THIS mount may reject the card on teardown.
+      owned.add(approvalId)
       this.broadcast(JSON.stringify({
         type: 'server-request',
         rpcId: approvalId,

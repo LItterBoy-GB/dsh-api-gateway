@@ -131,15 +131,24 @@ export class FollowRegistry {
   /** Diagnostic accessors for lifecycle assertions (tests and /health). */
   readonly stats = { opened: 0, closed: 0, lateOpens: 0, cleanupsTimedOut: 0 }
 
+  /**
+   * @param streamer - host stream opener (one follow per session).
+   * @param broadcast - sink for translated frames.
+   * @param log - diagnostic sink.
+   * @param assistantStream - opt-in live typing: when the host supports it, follow
+   *   requests carry `assistantStream:true` and the pump translates
+   *   `{type:'assistant-stream'}` back to the old `assistant/chunk` wire shape.
+   *   `false` (default) means the verified request shape adds not one byte.
+   * @param cleanupTimeoutMs - bounded budget for releasing a stalled iterator.
+   *
+   * Documented here rather than per-parameter: a JSDoc attached to a constructor
+   * parameter is inlined into the emitted signature with a trailing space, which
+   * makes `git show --check` fail on a generated artifact.
+   */
   constructor(
     private readonly streamer: SessionStreamer,
     private readonly broadcast: (json: string) => void,
     private readonly log: (line: string) => void,
-    /**
-     * 宿主支持 opt-in 直播流时（hostSupportsAssistantStream）follow 请求带
-     * `assistantStream:true`，泵把 `{type:'assistant-stream'}` 成员翻译回老
-     * assistant/chunk wire 形。false（默认）= 已验证线上一个字节都不多带。
-     */
     private readonly assistantStream: boolean = false,
     private readonly cleanupTimeoutMs: number = STREAM_CLEANUP_TIMEOUT_MS,
   ) {}

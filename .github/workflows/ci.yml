@@ -33,10 +33,10 @@ jobs:
       # bundled by the consuming deployment, but must at least parse).
       - run: node --experimental-strip-types --check src/index.ts
       - name: Smoke (optional — only when a gateway is reachable)
-        if: ${{ vars.DSH_AGW_BASE != '' }}
+        if: ${{ vars.DSH_GATEWAY_BASE != '' }}
         env:
-          DSH_AGW_BASE: ${{ vars.DSH_AGW_BASE }}
-          DSH_AGW_KEY: ${{ secrets.DSH_AGW_KEY }}
+          DSH_GATEWAY_BASE: ${{ vars.DSH_GATEWAY_BASE }}
+          DSH_GATEWAY_KEY: ${{ secrets.DSH_GATEWAY_KEY }}
         run: pnpm smoke
 
   # Standalone API stack (docker compose): build the node image from this checkout,

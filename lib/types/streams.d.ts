@@ -64,11 +64,6 @@ export declare class FollowRegistry {
     private readonly streamer;
     private readonly broadcast;
     private readonly log;
-    /**
-     * 宿主支持 opt-in 直播流时（hostSupportsAssistantStream）follow 请求带
-     * `assistantStream:true`，泵把 `{type:'assistant-stream'}` 成员翻译回老
-     * assistant/chunk wire 形。false（默认）= 已验证线上一个字节都不多带。
-     */
     private readonly assistantStream;
     private readonly cleanupTimeoutMs;
     private readonly entries;
@@ -85,13 +80,21 @@ export declare class FollowRegistry {
         lateOpens: number;
         cleanupsTimedOut: number;
     };
-    constructor(streamer: SessionStreamer, broadcast: (json: string) => void, log: (line: string) => void, 
     /**
-     * 宿主支持 opt-in 直播流时（hostSupportsAssistantStream）follow 请求带
-     * `assistantStream:true`，泵把 `{type:'assistant-stream'}` 成员翻译回老
-     * assistant/chunk wire 形。false（默认）= 已验证线上一个字节都不多带。
+     * @param streamer - host stream opener (one follow per session).
+     * @param broadcast - sink for translated frames.
+     * @param log - diagnostic sink.
+     * @param assistantStream - opt-in live typing: when the host supports it, follow
+     *   requests carry `assistantStream:true` and the pump translates
+     *   `{type:'assistant-stream'}` back to the old `assistant/chunk` wire shape.
+     *   `false` (default) means the verified request shape adds not one byte.
+     * @param cleanupTimeoutMs - bounded budget for releasing a stalled iterator.
+     *
+     * Documented here rather than per-parameter: a JSDoc attached to a constructor
+     * parameter is inlined into the emitted signature with a trailing space, which
+     * makes `git show --check` fail on a generated artifact.
      */
-    assistantStream?: boolean, cleanupTimeoutMs?: number);
+    constructor(streamer: SessionStreamer, broadcast: (json: string) => void, log: (line: string) => void, assistantStream?: boolean, cleanupTimeoutMs?: number);
     /** 打开该会话的 follow 流并启动泵（幂等：含开流中的会话，防并发双开）。 */
     ensure(sessionId: string): void;
     private start;
