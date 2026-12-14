@@ -5,6 +5,57 @@ by commit pin (`github:litestartup-com/dsh-api-gateway#<sha>`), so each entry
 records the peer window and the compatibility verification scope for that
 release.
 
+## 0.2.10
+
+### Changed
+
+- **DSH `0.3.0-rc.1` joins the peer window**: `@deepseek-ai/dsh-sandbox-policy`,
+  `@deepseek-ai/dsh-session` and `@deepseek-ai/dsh-settings` now declare
+  `^0.1.2-rc.1 || ^0.2.0-0 || ^0.2.1-rc.1 || ^0.2.2-0 || ^0.3.0-0` (five-range).
+  The old ceiling stopped below the 0.3.0 line, and DSH enforces peers at install
+  **and** startup, so a 0.3 host refused the whole bundle with
+  `incompatible-version` instead of mounting the row.
+- **Settings writes survive 0.2.0+ (`SettingsForms`)**: `@deepseek-ai/dsh-settings`
+  dropped `SettingsProvider` / `register()` / `watch()` at `0.2.0-rc.2` and never
+  brought them back — `0.3.0-rc.1` exposes `SettingsForms` only. The plugin now
+  feature-detects the service: the legacy `register()` path stays for `0.1.2`
+  hosts, and every later host resolves **its own profile entry id** from
+  `settings.describe()` (`ohdsh-api-facade` first, else the entry whose serialized
+  schema is exactly this Config) and persists through `settings.update(ns, patch)`.
+  No entry of ours → the previous memory-only posture plus a warning, never a
+  write that fails at request time.
+- **`enabled` admin switch mirrors locally**: 0.2.0+ has no settings watcher, so
+  `POST {prefix}/admin/enable` now applies the new value to the live runtime as
+  well as persisting it (it previously relied on `watch()`).
+- **Live `prefix` edits on 0.2.0+** come from the Loader remounting the row (an
+  ordinary config change), not from a settings watcher; `apply()` re-mounts the
+  routes at the new prefix.
+- **Type gate moved to the current corridor**: devDependencies pin the DSH
+  `0.3.0-rc.1` host (`@deepseek-ai/dsh-base` plus every package this plugin
+  imports, `cordis ^4.2.0`, `schemastery ~3.20.0`), so `pnpm build` compiles
+  against the newest corridor the peer window names. The same source still
+  compiles unchanged against the `0.1.2-rc.1` types — both type checks were run.
+  The emitted `lib/types/*.d.ts` therefore carry schemastery 3.20 generics; the
+  peer range stays `^3.18.1` so 0.2.x hosts (3.18.x) still pass DSH's peer check —
+  only a consumer that type-checks this package against a 3.18 host tree needs a
+  matching `schemastery` in its own devDependencies. Runtime is unaffected.
+
+### Fixed
+
+- `test/proxy.test.mjs` asserted the `0.0.1` sentinel for `host.describe`. With a
+  real host package resolvable from the dev tree the version probe now reports the
+  installed version, so the test asserts the contract (sentinel only when nothing
+  resolves, probe value otherwise) instead of one snapshot of it.
+
+### Compatibility verification scope
+
+- **Declared (semver)**: `0.1.2-rc.1`, `0.2.0`, `0.2.1-rc.1`, `0.2.2-0`, `0.3.0-0`.
+- **Verified this release**: `tsc` against the `0.3.0-rc.1` host types,
+  `node --test` (212/212) on that tree, and the strip-types parse of `src/`.
+- **Not verified**: any live host run on `0.3.0-rc.1` — it has no
+  `docker/profile-lock` entry or conformance corridor yet. The 0.2.x corridors are
+  unchanged from 0.2.9.
+
 ## 0.2.9
 
 ### Fixed

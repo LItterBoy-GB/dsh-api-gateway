@@ -16,13 +16,15 @@ DSH 的 `/api` 面带两层闸（信任栅栏 + 浏览器鉴权），跨机客�
 ## 支持的 DSH 版本
 
 门面跑在 DSH 宿主**内部**，兼容面 = 宿主版本。声明区间见 `package.json` 的
-`peerDependencies`（自门面 0.2.4 起为双区间 `^0.1.2-rc.1 || ^0.2.0-0`：0.2.0
+`peerDependencies`（自门面 0.2.10 起为五区间
+`^0.1.2-rc.1 || ^0.2.0-0 || ^0.2.1-rc.1 || ^0.2.2-0 || ^0.3.0-0`：0.2.0
 走廊打破了旧上界，且 DSH 宿主在安装期**与启动期**双重强制 peer 校验）；下表是
 **端到端实测通过**的配对——wire 契约、问答/授权卡片链、GUI token 捕获——而非仅
 semver 声明：
 
 | DSH | 状态 | 依据 |
 | --- | --- | --- |
+| `0.3.0-rc.1` | ⚠️ 仅声明 + 类型门 | 在 0.3.0-rc.1 宿主类型上跑 `tsc` + 同一棵树 212/212 单测（门面 0.2.10）；**尚未跑真实走廊**——需要 `0.3.0-rc.1` 的 profile-lock 与 conformance 行 |
 | `0.2.1-rc.5` | ✅ verified（门面 0.2.6-rc.1） | 全新隔离 profile 从 tgz 安装：真实模型回合、工具调用、续聊、直播 chunk、分页、问答、审批拒绝、取消、纯 HTTP 等待态与应答 |
 | `0.2.0-rc.2` | ✅ verified | 独立 Docker 栈上全链 smoke + 问答/授权卡片链 + V3→V4 会话卷迁移实测（门面 0.2.4，宿主 192.168.33.11）；npm `latest` 线 |
 | `0.1.5-rc.2` | ✅ verified | 门面 0.2.4 上的全链 + 卡片链双兼容回归（0.2.0 走廊改造后复验），以及此前 `#b592b4f` 的全链验证；见下方安装说明 |
@@ -43,14 +45,25 @@ semver 声明：
 
 > **0.2.0 走廊说明**（门面 0.2.4/0.2.5 吸收的差异，客户端零改动）：宿主
 > `wireStream.open` 增加了 duplex uplink/peer 参数（按函数元数探测，一份代码
-> 双代宿主通吃）；宿主侧 `ctx.settings.register` 已删除，0.2.0 宿主的持久密钥
-> 路径改走**组合配置**（Docker 栈 entrypoint 把 `GW_KEY` 注入 profile patch；
-> 此时 `POST {prefix}/key` 自助发放的密钥仅存内存）；会话日志升到 V4（V3 卷
+> 双代宿主通吃）；宿主侧 `ctx.settings.register` 已删除（0.2.0 起换成
+> `SettingsForms`；门面 0.2.10 起改为按 profile entry id 调
+> `settings.update(ns, patch)` 落盘，此前自助发放的 `POST {prefix}/key` 密钥
+> 仅存内存，Docker 栈因此一直以 entrypoint 注入 `GW_KEY` 为主路径）；会话日志升到 V4（V3 卷
 > 读取时单向迁移——升级前先备份）；DeepSeek 会话日志上传默认**开启**（Docker
 > 栈在 profile patch 里显式钉关）；流式增量移出持久日志、改为 opt-in 直播通道
 > ——0.2.5 起门面订阅该通道，并按冻结的 `assistant/chunk` 帧形重新广播，
 > 打字机客户端零改动继续流式。对外 wire 契约本身不变——钉在旧门面提交上的
 > manager 等消费者经本门面访问 0.2.0 宿主零改动。
+
+> **0.3.0 走廊说明**（门面 0.2.10）：区间新增 `^0.3.0-0`；没有它，0.3 宿主会以
+> `incompatible-version` 直接拒载整个 bundle，连插件行都不会挂载。两处宿主面
+> 变化靠**运行时特性探测**吸收、不靠版本分支：`@deepseek-ai/dsh-settings` 在
+> `0.2.0-rc.2` 就把 `SettingsProvider.register()/watch()` 换成了 `SettingsForms`，
+> 所以持久化改写 `settings.update(ns, patch)`，`ns` 由 `describe()` 解析出本插件
+> 自己的 profile entry id；投影变更通知改为「每个被驱动事件一帧 + 日志 watermark」，
+> 控制流桥本来就按 `changes` 数组消费，形状不变。0.3.0 还要求宿主 Node ≥ 24.22.3，
+> 这一条随走廊镜像一起改；补上 `0.3.0-rc.1` 的 profile-lock 与 conformance 行，
+> 才把上表的「仅声明」变成「verified」。
 
 消费方按**提交**钉版（`github:litestartup-com/dsh-api-gateway#<sha>`），每条 DSH
 线在钉版移动前重新实测，验证记录在内部设计库（`dsh-facts`）。`0.1.6-alpha.*` /

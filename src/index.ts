@@ -27,9 +27,10 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { WebRoute, WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { SessionId, SessionStore } from '@deepseek-ai/dsh-session'
 import { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
-// 0.1.2（A2-10）：settingsNamespace 运行时导出已删，但 dsh-settings 的模块增补
-// 声明（ctx.settings: SettingsProvider）仍在本包——保留 type import 以加载它。
-import type { SettingsProvider } from '@deepseek-ai/dsh-settings'
+// settings 的 Context 模块增补（ctx.settings）由本包提供，保留 type import 以加载它。
+// 取 SettingsNamespace：它在 0.1.2–0.3.0 全程存在；SettingsProvider 随 0.3.0 的
+// register() 一起被删除，不能再引用。
+import type { SettingsNamespace } from '@deepseek-ai/dsh-settings'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { createRequire } from 'node:module'
 import z from '@deepseek-ai/schemastery'
@@ -169,6 +170,61 @@ export const Config = z.object({
   proxyWhitelist: z.array(z.string()).default([...DEFAULT_PROXY_WHITELIST]),
   historyTimeoutMs: z.number().step(1).min(1).default(30_000),
 })
+
+/**
+ * The settings surface this plugin drives, spelled out per host line instead of
+ * imported: 0.3.0 removed `SettingsProvider`/`register()`, and the module that
+ * ships `SettingsForms` exports no provider type at all. A structural pair keeps
+ * one source tree loadable on 0.1.2–0.3.x.
+ *
+ * `LegacySettingsProvider` is the 0.1.2 shape: register() returns a live
+ * namespace scope with get/watch/update.
+ */
+interface LegacySettingsProvider {
+  register: (ns: string, schema: unknown, options: { base: Config; applies: 'live' }) => LegacySettingsScope
+}
+interface LegacySettingsScope {
+  get: () => Config
+  watch: (listener: (next: Config, prev: Config) => void) => unknown
+  update: (patch: object) => Promise<void>
+}
+/** One profile entry the settings service can address (0.2.0+ SettingsForms). */
+interface SettingsFormDescriptor {
+  ns: string
+  schema?: unknown
+}
+/** 0.2.0+: `ctx.settings` is SettingsForms — form reads/writes only, no register(). */
+interface SettingsFormsLike {
+  describe: (options?: { redactSecrets?: boolean }) => SettingsFormDescriptor[]
+  update: (ns: string, patch: object, expectedRevision?: number) => Promise<void>
+}
+
+/**
+ * The profile entry id this plugin's config row carries — the id in the bundle
+ * patch (`cordis.patch.yml`) and the documented install. 0.3.0 writes settings by
+ * entry id, so persistence needs this exact namespace; DSH ships a built-in
+ * `@deepseek-ai/dsh-api-gateway` (the typert Remote dispatcher), so a card keyed
+ * 'api-gateway' would be indistinguishable from it in the plugin list.
+ */
+const SETTINGS_NS = 'ohdsh-api-facade' as SettingsNamespace & string
+
+/**
+ * Resolve this plugin's own profile entry id. 0.2.0+ writes settings by entry id
+ * and offers no way to register one, so the id comes from `describe()`: the
+ * documented `ohdsh-api-facade` row first, then any entry whose serialized schema
+ * is exactly this Config (a profile that renamed the row still gets durable
+ * writes). `null` means no entry of ours is addressable — the caller then keeps
+ * the memory-only posture instead of failing writes at request time.
+ */
+const resolveSettingsNamespace = (forms: SettingsFormsLike): string | null => {
+  const descriptors = forms.describe()
+  if (descriptors.some((descriptor) => descriptor.ns === SETTINGS_NS)) return SETTINGS_NS
+  const schema = JSON.stringify(Config.toJSON())
+  const match = descriptors.find(
+    (descriptor) => descriptor.schema !== undefined && JSON.stringify(descriptor.schema) === schema,
+  )
+  return match === undefined ? null : match.ns
+}
 
 export default {
   inject: ['webServer'],
@@ -1052,9 +1108,10 @@ export default {
           try { await settingsScope.update({ enabled: nextEnabled }) } catch (error) {
             return sendJson(res, 500, { error: 'settings_update_failed', detail: errorDetail(error) })
           }
-        } else {
-          cfg = { ...cfg, enabled: nextEnabled }
         }
+        // Mirrored locally, not left to a settings watcher: 0.3.0 has none, and a
+        // switch that only takes effect after the row remounts is not a switch.
+        cfg = { ...cfg, enabled: nextEnabled }
         return sendJson(res, 200, { enabled: cfg.enabled })
       }
       // Replaces the provisioned key only. apiKeys is the operator's own list
@@ -1411,31 +1468,48 @@ export default {
       })
     })
 
-    // Settings integration: expose the gateway Config as a live settings
-    // namespace so edits apply without a restart. Secret fields (adminKey /
-    // apiKeys) are declared role('secret') in the schema, so the wire surface
-    // redacts them. Non-fatal by design: a deployment without a settings
-    // provider simply keeps the composition-row config.
+    // Settings integration. Secret fields (adminKey / apiKeys) are declared
+    // role('secret') in the schema, so the wire surface redacts them.
     //
-    // The namespace is 'ohdsh-api-facade': DSH ships a built-in
-    // @deepseek-ai/dsh-api-gateway (the typert Remote dispatcher), so a card
-    // keyed 'api-gateway' would be indistinguishable from it in the plugin list.
+    // Two host shapes, one writer:
+    // - 0.1.2 only: register() exposes the gateway Config as a live namespace;
+    //   edits land through the returned scope and arrive back via watch().
+    // - 0.2.0+: register()/watch() are gone. `ctx.settings` is SettingsForms,
+    //   business plugins read the Config cordis resolved for apply(), and an
+    //   ordinary config edit remounts this row (so a prefix change re-mounts the
+    //   routes without a watcher). Only writes still go through the service, by
+    //   profile entry id — resolved from describe(), never assumed.
+    //
+    // Non-fatal by design: a deployment with no settings service keeps the
+    // composition-row config and reports `persisted:false` on provisioning.
     ctx.inject(['settings'], (sctx) => {
+      const settings = sctx.settings as unknown as Partial<LegacySettingsProvider> & Partial<SettingsFormsLike>
       try {
-        // 0.1.2（A2-10）：settingsNamespace 运行时导出已删——命名空间是编译期
-        // 校验的字符串字面量（小写连字符标识符），register 签名不变。
-        const provider: SettingsProvider = sctx.settings
-        const scope = provider.register('ohdsh-api-facade', Config, { base: config, applies: 'live' })
-        settingsScope = scope
-        const resolved = scope.get()
-        const prefixChanged = resolved.prefix !== cfg.prefix
-        cfg = resolved
-        if (prefixChanged) mountRoutes()
-        scope.watch((next, prev) => {
-          const changed = next.prefix !== prev.prefix
-          cfg = next
-          if (changed) mountRoutes()
-        })
+        if (typeof settings.register === 'function') {
+          const scope = (settings as LegacySettingsProvider)
+            .register(SETTINGS_NS, Config, { base: config, applies: 'live' })
+          settingsScope = { update: (patch) => scope.update(patch) }
+          const resolved = scope.get()
+          const prefixChanged = resolved.prefix !== cfg.prefix
+          cfg = resolved
+          if (prefixChanged) mountRoutes()
+          scope.watch((next, prev) => {
+            const changed = next.prefix !== prev.prefix
+            cfg = next
+            if (changed) mountRoutes()
+          })
+          return
+        }
+        if (typeof settings.update !== 'function' || typeof settings.describe !== 'function') {
+          throw new Error('settings service exposes neither register() nor the SettingsForms pair')
+        }
+        const forms = settings as SettingsFormsLike
+        const ns = resolveSettingsNamespace(forms)
+        if (ns === null) {
+          ctx.logger?.warn?.('[ohdsh-api-facade] no settings entry matches this plugin: config edits and provisioned keys stay in memory. Add the row id ohdsh-api-facade to the profile patch, or set config.apiKeys for a durable key.')
+          return
+        }
+        settingsScope = { update: (patch) => forms.update(ns, patch) }
       } catch (error) {
         ctx.logger?.warn?.('[ohdsh-api-facade] settings namespace not registered: ' + String(error))
       }

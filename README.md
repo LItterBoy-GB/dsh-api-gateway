@@ -24,7 +24,7 @@ API-key auth and a deny-by-default whitelist.
 
 The facade runs **inside** a DSH host, so its compatibility surface is the host
 version. The declared range lives in `package.json` `peerDependencies`
-(`^0.1.2-rc.1 || ^0.2.0-0 || ^0.2.1-rc.1 || ^0.2.2-0` — quad-range since facade 0.2.6: the 0.2.0 corridor
+(`^0.1.2-rc.1 || ^0.2.0-0 || ^0.2.1-rc.1 || ^0.2.2-0 || ^0.3.0-0` — five-range since facade 0.2.10: the 0.2.0 corridor
 broke the old ceiling, and the DSH host enforces peers at install **and**
 startup); the pairings below are the ones **verified end-to-end** — wire
 contract, question/approval card chains, and GUI token capture — not merely
@@ -32,6 +32,7 @@ semver-declared:
 
 | DSH | Status | Evidence |
 | --- | --- | --- |
+| `0.3.0-rc.1` | ⚠️ declared, type-gated | `tsc` against the 0.3.0-rc.1 host types + 212/212 unit tests on that tree (facade 0.2.10); **no live corridor run yet** — needs a `0.3.0-rc.1` profile-lock + conformance row |
 | `0.2.1-rc.5` | ✅ verified (facade 0.2.6-rc.1) | Fresh isolated profile installed from the candidate tgz: real model turns, tool call, continuation, live chunks, paging, question card, approval decline, cancel, and pure-HTTP waiting state + answer |
 | `0.2.0-rc.2` | ✅ verified | Full-chain smoke + question/approval card chains + V3→V4 session-volume migration on the standalone Docker stack (facade 0.2.4, host 192.168.33.11); npm `latest` line |
 | `0.1.5-rc.2` | ✅ verified | Full-chain + card-chain smoke on facade 0.2.4 (dual-compat regression of the 0.2.0 corridor work) and on `#b592b4f` before it; see the install note below |
@@ -73,6 +74,19 @@ semver-declared:
 > yet verified end-to-end**; the manager matrix marks them `pending` until the
 > pilot and conformance gates pass (ALIGN-26 cards). `0.2.2` additionally
 > requires Node ≥ 24.9, which is a separate image change.
+
+> **0.3.0 corridor note** (facade 0.2.10): the window adds `^0.3.0-0`; without it
+> a 0.3 host refuses the bundle with `incompatible-version` and never mounts the
+> row. Two host surfaces moved and are handled by feature detection, not by a
+> version switch: `@deepseek-ai/dsh-settings` replaced
+> `SettingsProvider.register()/watch()` with `SettingsForms` at `0.2.0-rc.2`, so
+> durable writes now go through `settings.update(ns, patch)` against the plugin's
+> own profile entry id (resolved from `describe()`); and projection change feeds
+> publish one frame per driven event tagged with the log watermark, which the
+> control-stream bridge already consumes as a `changes` array. `0.3.0` also
+> requires Node ≥ 24.22.3 on the host, so an image change comes with the corridor
+> lock — that lock plus a conformance row is what turns this row from *declared*
+> into *verified*.
 >
 > **0.2.2 runtime adaptations** (align-06): the facade is a session-projection
 > *consumer*, not a provider — it reads projections through `session/control`

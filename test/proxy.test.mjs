@@ -6,6 +6,7 @@ import { EventEmitter } from 'node:events'
 import { DEFAULT_PROXY_WHITELIST, isProxyMethodAllowed } from '../lib/proxy.js'
 import { translateRecords } from '../lib/adapter.js'
 import { argsFor, isMigrated, invokeRemote, readHistory, REMOTE_METHODS, translateModelCatalog } from '../lib/adapter.js'
+import { HOST_VERSION, UNKNOWN_HOST_VERSION } from '../lib/adapter.js'
 import plugin from '../lib/index.js'
 
 // ---- pure helpers ----
@@ -47,12 +48,19 @@ test('adapter: session.list maps to session/list with descriptor-named args', as
   assert.deepEqual(calls[0], { namespace: 'session', method: 'list', args: { _request: { cursor: 'c1' } }, signal: undefined })
 })
 
-test('adapter: host.describe is synthesized (0.1.2 has no such Remote)', async () => {
+test('adapter: host.describe is synthesized (no such Remote on the host)', async () => {
   assert.equal(isMigrated('host.describe'), true, 'synthesized methods count as migrated')
   let called = false
   const invoker = { invoke: async () => { called = true; return {} } }
   const value = await invokeRemote(invoker, 'host.describe', {})
-  assert.deepEqual(value, { version: '0.0.1' }, 'the old contract constant (DSH-FACTS §6)')
+  // The probe reads @deepseek-ai/dsh or dsh-base from the resolved tree, so the
+  // value tracks whatever host (or devDependency) is installed: assert the
+  // contract, not one snapshot of it. `0.0.1` is the sentinel for "nothing
+  // resolvable", which is exactly what an install without dsh-base gets.
+  assert.equal(typeof value.version, 'string')
+  assert.equal(value.version, HOST_VERSION.version, 'host.describe reports the probed version')
+  assert.equal(value.version === UNKNOWN_HOST_VERSION, !HOST_VERSION.known,
+    'the protocol sentinel is only used when no host package resolves')
   assert.equal(called, false, 'synthesis must not touch the dispatcher')
 })
 
@@ -580,4 +588,3 @@ test('a disabled proxy answers 503 while health stays up', async () => {
     await upstream.close()
   }
 })
-
