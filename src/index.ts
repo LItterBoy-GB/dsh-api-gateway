@@ -1256,6 +1256,12 @@ export default {
       const route: WebRoute = {
         kind: 'prefix',
         path: cfg.prefix,
+        // 0.2.2-rc.2 起 WebServer 路由默认 auth:'required'（宿主要先认证出 Peer
+        // 才放行），监控用的 /health 会因此变成 401。本网关自带 API-Key 鉴权，
+        // 保留自己的准入边界：整条 prefix 显式声明 anonymous。升级卡
+        // v0.2.2-rc.2/connection-page-peer（"Previously public handlers … need
+        // explicit anonymous declarations"）。
+        auth: 'anonymous',
         // The promise is returned so the carrier (and tests) can await the
         // full response lifecycle; SSE-style long responses were removed in S3.
         handler: (req, res) => Promise.resolve(dispatch(req, res)).catch((error) => {
@@ -1274,6 +1280,9 @@ export default {
       for (const path of [cfg.prefix + '/events.mux', cfg.prefix + '/proxy/events.mux']) {
         const upgrade: WebUpgradeRoute = {
           path,
+          // Same admission boundary as the HTTP prefix above: the mux handshake
+          // authenticates with the gateway key, not with a host session token.
+          auth: 'anonymous',
           handler: (req, socket, head) => proxyUpgrade(wss, req, socket, head),
         }
         disposeUpgrades.push(webServer.registerUpgrade(upgrade))

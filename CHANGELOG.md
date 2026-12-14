@@ -5,6 +5,31 @@ by commit pin (`github:litestartup-com/dsh-api-gateway#<sha>`), so each entry
 records the peer window and the compatibility verification scope for that
 release.
 
+## 0.2.11
+
+### Fixed
+
+- **`/health` and the mux are reachable on 0.2.2+ hosts again**: DSH
+  `0.2.2-rc.2` made every `webServer.register`/`registerUpgrade` route default to
+  `auth: 'required'` (upgrade card `v0.2.2-rc.2/connection-page-peer`:
+  "previously public handlers, resources, fallbacks, and upgrades need explicit
+  anonymous declarations"). The facade declares no rule, so on a 0.2.2+/0.3 host
+  the host answered **401** (or 503 without an authorization decision) before the
+  plugin's own API-Key gate ran — measured on the desktop profile against DSH
+  `0.3.0-rc.1`: `GET /api-gw/v1/health` → `401 unauthorized`.
+  The HTTP prefix route and both mux upgrade routes now declare
+  `auth: 'anonymous'`. Admission is unchanged in substance: every business
+  endpoint still requires the gateway API key, the whitelist still refuses
+  unlisted methods, and `/health` exposes no secret (`apiKeySet` is a boolean).
+  Older hosts (≤ `0.2.2-rc.1`) ignore the field.
+
+### Compatibility verification scope
+
+- Verified: `tsc` against the `0.3.0-rc.1` host types, `node --test` (all green),
+  and a live desktop-profile probe (`/api-gw/v1/health` → 200 with
+  `hostVersion.known:false` and `dshVersion:"0.0.1"` — the desktop host packages
+  live inside `app.asar`, so the version probe stays on the sentinel there).
+
 ## 0.2.10
 
 ### Changed
