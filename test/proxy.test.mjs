@@ -69,7 +69,8 @@ test('adapter: 补映射——rename/fork/updateQueue/attachment/models/selectMo
     assert.equal(isMigrated(m), true, m + ' must be migrated')
   }
   assert.deepEqual(REMOTE_METHODS['session.rename'], { namespace: 'session', method: 'rename' })
-  assert.deepEqual(REMOTE_METHODS['session.models'], { namespace: 'session', method: 'modelCatalog' })
+  // 0.2.3-alpha.3 起目录在 models 命名空间；老宿主由 invokeRemote 的回落链覆盖。
+  assert.deepEqual(REMOTE_METHODS['session.models'], { namespace: 'models', method: 'catalog' })
   assert.deepEqual(argsFor('session.rename', { sessionId: 's1', title: 't' }), { request: { sessionId: 's1', title: 't' } })
   assert.deepEqual(argsFor('session.rename', { sessionId: null, title: null }), { request: {} }, 'nulls dropped (strict codec)')
   assert.deepEqual(argsFor('session.fork', { sessionId: 's1', atSeq: 3 }), { request: { sessionId: 's1', atSeq: 3 } })
@@ -99,6 +100,26 @@ test('adapter: modelCatalog → 老 SessionModels 翻译（routable 语义对齐
   const unroutable = translateModelCatalog({ default: { provider: 'p9' }, routableProviders: [] })
   assert.equal(unroutable.routable, false, '当前 provider 不在 routableProviders = 不可路由')
   assert.equal(translateModelCatalog(null), null)
+})
+
+test('adapter: session.models falls back to the legacy coordinate only on a missing endpoint', async () => {
+  const calls = []
+  const newNs = { invoke: async (request) => {
+    calls.push(request)
+    if (request.namespace === 'models') {
+      throw new Error('invoke: typert gateway: models/catalog: no active Remote method exports this endpoint')
+    }
+    return { default: { provider: 'p1', model: 'm1' }, routableProviders: ['p1'], groups: [] }
+  } }
+  const value = await invokeRemote(newNs, 'session.models', {})
+  assert.deepEqual(value.current, { provider: 'p1', model: 'm1' }, '老端点结果照旧翻译')
+  assert.equal(value.routable, true)
+  assert.deepEqual(calls.map((c) => [c.namespace, c.method]), [['models', 'catalog'], ['session', 'modelCatalog']],
+    'new coordinate first, legacy fallback second')
+
+  // 一个业务拒绝（凭据不可用）必须原样抛出——不能被当成“端点不存在”再走回落。
+  const business = { invoke: async () => { throw new Error('models/provider-credentials-unavailable') } }
+  await assert.rejects(() => invokeRemote(business, 'session.models', {}), /provider-credentials-unavailable/)
 })
 
 test('adapter: session.create maps to session/create with request-named args', async () => {

@@ -43,9 +43,30 @@ export const REMOTE_METHODS: Readonly<Record<string, { readonly namespace: strin
   'session.fork': { namespace: 'session', method: 'fork' },
   'session.updateQueue': { namespace: 'session', method: 'updateQueue' },
   'session.attachment': { namespace: 'session', method: 'attachment' },
-  'session.models': { namespace: 'session', method: 'modelCatalog' },
+  // 0.2.3-alpha.3 起模型目录移到设置控制器的 `models` 命名空间（升级卡
+  // v0.2.3-alpha.3/models-remote：`remote.session.modelCatalog()` →
+  // `remote.models.catalog()`）。老宿主只有 session/modelCatalog——见
+  // MODEL_CATALOG_ENDPOINTS 的回落链。
+  'session.models': { namespace: 'models', method: 'catalog' },
   'session.selectModel': { namespace: 'session', method: 'selectModel' },
 }
+
+/**
+ * Where `session.models` lives, newest first.
+ *
+ * The catalog moved out of the Session controller at DSH `0.2.3-alpha.3`
+ * (`models/catalog`); 0.1.2–0.2.3-alpha.2 hosts only export
+ * `session/modelCatalog`. Dispatching the new coordinate first and falling back
+ * on the host's "no active Remote method exports this endpoint" keeps one code
+ * path for every corridor instead of a version switch.
+ */
+const MODEL_CATALOG_ENDPOINTS: ReadonlyArray<{ readonly namespace: string; readonly method: string }> = [
+  { namespace: 'models', method: 'catalog' },
+  { namespace: 'session', method: 'modelCatalog' },
+]
+
+/** The host's own wording for "this coordinate is not served" (dispatch, not business failure). */
+const MISSING_ENDPOINT = /no active Remote method exports this endpoint/i
 
 /**
  * Which anchor produced the host version, so a caller can tell "we really know"
@@ -316,8 +337,36 @@ export const invokeRemote = async (
   if (target === undefined) {
     throw new Error(`gateway: method ${JSON.stringify(method)} is not migrated to the in-process adapter`)
   }
-  const value = await invoker.invoke({ namespace: target.namespace, method: target.method, args: argsFor(method, payload), signal })
-  return method === 'session.models' ? translateModelCatalog(value) : value
+  const args = argsFor(method, payload)
+  if (method === 'session.models') {
+    return translateModelCatalog(await invokeModelCatalog(invoker, args, signal))
+  }
+  const value = await invoker.invoke({ namespace: target.namespace, method: target.method, args, signal })
+  return value
+}
+
+/**
+ * Read the model catalog from the first coordinate this host serves.
+ *
+ * Only a dispatch-level "endpoint not exported" falls through to the legacy
+ * coordinate; a business refusal (no credentials, provider down) is the host's
+ * answer and must reach the caller unchanged.
+ */
+const invokeModelCatalog = async (
+  invoker: GatewayInvoker,
+  args: Readonly<Record<string, unknown>>,
+  signal?: AbortSignal,
+): Promise<unknown> => {
+  let lastError: unknown
+  for (const endpoint of MODEL_CATALOG_ENDPOINTS) {
+    try {
+      return await invoker.invoke({ namespace: endpoint.namespace, method: endpoint.method, args, signal })
+    } catch (error) {
+      lastError = error
+      if (!MISSING_ENDPOINT.test(String((error as Error)?.message ?? error))) throw error
+    }
+  }
+  throw lastError
 }
 
 /**

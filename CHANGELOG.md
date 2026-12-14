@@ -5,6 +5,29 @@ by commit pin (`github:litestartup-com/dsh-api-gateway#<sha>`), so each entry
 records the peer window and the compatibility verification scope for that
 release.
 
+## 0.2.12
+
+### Fixed
+
+- **`session.models` works on 0.2.3-alpha.3+ hosts**: the model catalog moved out
+  of the Session controller into the settings controller's `models` namespace
+  (upgrade card `v0.2.3-alpha.3/models-remote`:
+  `remote.session.modelCatalog()` → `remote.models.catalog()`). The facade kept
+  calling `session/modelCatalog`, so on DSH `0.3.0-rc.1` the call failed with
+  `invoke: typert gateway: session/modelCatalog: no active Remote method exports
+  this endpoint` — a remote client could list sessions but not pick a model.
+  The adapter now dispatches `models/catalog` first and falls back to
+  `session/modelCatalog` **only** on that dispatch error, so 0.1.2–0.3.x share one
+  code path; a business refusal (`models/provider-credentials-unavailable`, …)
+  reaches the caller unchanged instead of triggering the fallback.
+
+### Compatibility verification scope
+
+- Verified live on the desktop profile (DSH `0.3.0-rc.1`, facade 0.2.12):
+  `session.models` returns the deployment catalog instead of the missing-endpoint
+  error; `host.describe`, `session.list`, `session.create` answer normally.
+- `node --test`: 216/216 (new fallback + legacy-coordinate tests).
+
 ## 0.2.11
 
 ### Fixed
