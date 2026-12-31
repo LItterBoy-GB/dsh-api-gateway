@@ -5,6 +5,16 @@ by commit pin (`github:litestartup-com/dsh-api-gateway#<sha>`), so each entry
 records the peer window and the compatibility verification scope for that
 release.
 
+## 0.2.13
+
+### Changed
+
+- Allow DSH `0.4.0-rc.2` in the existing DSH peer ranges so the desktop
+  bundle compatibility check can load the facade. Previously supported peer
+  ranges remain unchanged; other 0.4 releases are not yet declared supported.
+- Page older session history through `session/events` when the host no longer
+  exports `session/page`, preserving the pinned cursor and legacy endpoint.
+
 ## 0.2.12
 
 ### Fixed

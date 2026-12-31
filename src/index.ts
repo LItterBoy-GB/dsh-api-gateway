@@ -43,7 +43,7 @@ import { ControlBridge } from './streams.js'
 import { Answerer, type RemoteEventCarrier } from './answerer.js'
 import { isRemoteSandboxMode, REMOTE_SANDBOX_MODES } from './sandbox-mode.js'
 import { HostBridge, HostCallError } from './host-bridge.js'
-import { decodeCursor, nextCursorFor, pageRequestArgs, pagingOutcome, resolveLimit, snapshotThroughSeq } from './history-paging.js'
+import { decodeCursor, invokeHistoryPage, nextCursorFor, pagingOutcome, resolveLimit, snapshotThroughSeq } from './history-paging.js'
 // 加载 ctx.typertGateway 的 Context 模块增补（0.1.2 内置 Remote 分发器）。
 import type { TypertGateway } from '@deepseek-ai/dsh-api-gateway/types'
 
@@ -660,12 +660,7 @@ export default {
           const pageScope = requestScope(req, res, lifetime.signal, cfg.historyTimeoutMs)
           let page: unknown
           try {
-            page = await hostBridge.invoke({
-              namespace: 'session',
-              method: 'page',
-              args: pageRequestArgs(sessionId, cursor.cursor, limitResult.limit),
-              signal: pageScope.signal,
-            } as never)
+            page = await invokeHistoryPage((request) => hostBridge.invoke(request), sessionId, cursor.cursor, limitResult.limit, pageScope.signal)
           } catch (error) {
             const why = pageScope.reason()
             if (why !== null) {
@@ -681,7 +676,7 @@ export default {
             // session is unknown or the caller lacks permission).
             const codeMissing = typeof code === 'string'
               && /^(gateway\/method-unavailable|gateway\/ambiguous-endpoint)$/.test(code)
-            const messageMissing = /not a function|is not available|no callable|method-unavailable/i
+            const messageMissing = /not a function|is not available|no callable|method-unavailable|session\/events: no active Remote method exports this endpoint/i
               .test(String((error as Error)?.message ?? error))
             const unavailable = failure === 'gateway-unavailable'
               || codeMissing
@@ -690,7 +685,7 @@ export default {
               return sendJson(res, 200, {
                 type: 'server-response',
                 rpcId,
-                result: { ok: false, error: { code: 'history/paging-unsupported', message: 'this host exposes no session/page Remote' } },
+                result: { ok: false, error: { code: 'history/paging-unsupported', message: 'this host exposes no supported session history paging Remote' } },
               })
             }
             // Real business error (unknown session, permission, bad window): keep it.

@@ -19,6 +19,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { createServer } from 'node:http'
 import { EventEmitter } from 'node:events'
 import plugin from '../lib/index.js'
+import { encodeCursor } from '../lib/history-paging.js'
 import { makeTrackedStream } from '../scripts/validation/lib/tracked-stream.mjs'
 
 const startUpstream = () => new Promise((resolve) => {
@@ -77,14 +78,14 @@ const call = async (web, method, url, { headers = {}, body = null } = {}) => {
   return res
 }
 
-const boot = async (config, streamImpl, { historyTimeoutMs } = {}) => {
+const boot = async (config, streamImpl, { historyTimeoutMs, invokeImpl } = {}) => {
   const root = new Context()
   const web = makeWebServer()
   root.provide('webServer', web)
   const bootCtx = root.intercept('logger', { level: 3 })
   const streams = []
   root.provide('typertGateway', {
-    invoke: async () => ({ items: [] }),
+    invoke: invokeImpl ?? (async () => ({ items: [] })),
     stream: async (request) => {
       streams.push(request)
       return streamImpl(request, streams.length)
@@ -105,6 +106,53 @@ const historyBody = (sessionId = 's1') => Buffer.from(JSON.stringify({
 }))
 const historyCall = (web) => call(web, 'POST', '/api-gw/v1/proxy/session.history', {
   headers: { 'x-api-key': 'k1', 'content-type': 'application/json' }, body: historyBody(),
+})
+
+test('history paging falls back to session/events on 0.4 while retaining the pinned window', async () => {
+  const calls = []
+  const cursor = encodeCursor({ sessionId: 's1', throughSeq: 9, beforeSeq: 6 })
+  const { web, fiber } = await boot({}, async () => { throw new Error('unexpected stream') }, {
+    invokeImpl: async (request) => {
+      calls.push(request)
+      if (request.method === 'page') throw new Error('typert gateway: session/page: no active Remote method exports this endpoint')
+      assert.equal(request.method, 'events')
+      return { records: [{ type: 'event', event: { type: 'user/message', seq: 4, data: {} } }], hasMore: true }
+    },
+  })
+  try {
+    const body = Buffer.from(JSON.stringify({ type: 'client-request', rpcId: 'r1', method: 'session.history', payload: { sessionId: 's1', cursor, limit: 2 } }))
+    const res = await call(web, 'POST', '/api-gw/v1/proxy/session.history', { headers: { 'x-api-key': 'k1' }, body })
+    const result = JSON.parse(res.body).result
+    assert.equal(result.ok, true)
+    assert.equal(result.value.events[0].event.seq, 4)
+    assert.equal(result.value.throughSeq, 9)
+    assert.ok(result.value.nextCursor)
+    assert.deepEqual(calls.map(({ method }) => method), ['page', 'events'])
+    assert.deepEqual(calls[1].args, { request: { address: { kind: 'session', sessionId: 's1' }, throughSeq: 9, beforeSeq: 6, maxMessages: 2 } })
+    assert.equal(calls[0].signal, calls[1].signal)
+  } finally { await fiber.dispose() }
+})
+
+test('history paging preserves a legacy page and does not retry business errors', async () => {
+  for (const shouldFail of [false, true]) {
+    const calls = []
+    const cursor = encodeCursor({ sessionId: 's1', throughSeq: 9, beforeSeq: 6 })
+    const { web, fiber } = await boot({}, async () => { throw new Error('unexpected stream') }, {
+      invokeImpl: async (request) => {
+        calls.push(request.method)
+        if (shouldFail) throw Object.assign(new Error('permission denied'), { code: 'session/forbidden' })
+        return { records: [{ type: 'event', event: { type: 'user/message', seq: 4, data: {} } }], hasMore: false }
+      },
+    })
+    try {
+      const body = Buffer.from(JSON.stringify({ type: 'client-request', rpcId: 'r1', method: 'session.history', payload: { sessionId: 's1', cursor } }))
+      const res = await call(web, 'POST', '/api-gw/v1/proxy/session.history', { headers: { 'x-api-key': 'k1' }, body })
+      const result = JSON.parse(res.body).result
+      assert.equal(result.ok, !shouldFail)
+      if (shouldFail) assert.equal(result.error.code, 'session/forbidden')
+      assert.deepEqual(calls, ['page'])
+    } finally { await fiber.dispose() }
+  }
 })
 
 /** Resolve with the response, or report that it never settled. */

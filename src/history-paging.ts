@@ -12,7 +12,7 @@
  *
  * A request without `cursor` keeps working exactly as before. A request WITH a
  * cursor pages backwards through the durable log using the host's own
- * `session/page` Remote (`{address, throughSeq, beforeSeq, maxMessages}`).
+ * `session/page` or `session/events` Remote (`{address, throughSeq, beforeSeq, maxMessages}`).
  *
  * Design rules that matter for correctness (see the review plan §7.1):
  *   - `throughSeq` is pinned to the ORIGINAL snapshot cursor for the whole
@@ -144,8 +144,8 @@ export const durableSeqs = (records: readonly HistoryRecord[]): number[] => {
  * Compute the cursor position for the NEXT (older) page.
  *
  * `beforeSeq` is exclusive on the host side (`session/page` returns records
- * strictly before it), so the position becomes "the earliest seq we have seen
- * minus one". When the page carries no durable record there is nothing older to
+ * strictly before it), so the position is the earliest seq we have seen.
+ * When the page carries no durable record there is nothing older to
  * ask for, and no cursor is produced.
  * @param records - the page just returned.
  * @param throughSeq - the pinned anchor of this paging run.
@@ -174,6 +174,27 @@ export const pageRequestArgs = (sessionId: string, cursor: HistoryCursor, limit:
     maxMessages: limit,
   },
 })
+
+/** Read an older page using the legacy coordinate, or the 0.4 replacement.
+ * Only a missing `session/page` dispatch triggers the fallback: business
+ * errors and cancellation must never be retried as a different operation.
+ */
+export const invokeHistoryPage = async (
+  invoke: (request: { namespace: string; method: string; args: Record<string, unknown>; signal: AbortSignal }) => Promise<unknown>,
+  sessionId: string,
+  cursor: HistoryCursor,
+  limit: number,
+  signal: AbortSignal,
+): Promise<unknown> => {
+  const request = { namespace: 'session', method: 'page', args: pageRequestArgs(sessionId, cursor, limit), signal }
+  try {
+    return await invoke(request)
+  } catch (error) {
+    const message = String((error as Error)?.message ?? error)
+    if (signal.aborted || !/session\/page: no active Remote method exports this endpoint\s*$/i.test(message)) throw error
+    return await invoke({ ...request, method: 'events' })
+  }
+}
 
 /**
  * Detect a capability gap honestly: a page that reports more data while giving
